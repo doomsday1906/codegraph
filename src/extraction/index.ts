@@ -3162,6 +3162,7 @@ export class ExtractionOrchestrator {
     const reusableFailedRefs: UnresolvedReference[] = [];
     const failedRefsToReinsert: UnresolvedReference[] = [];
     const preservedUnresolvedRefIds = new Set<number>();
+    const failedRowsToRetryInPlace = new Set<number>();
     const existingUnresolvedRefs = existingFile ? this.queries.getFileUnresolvedReferences(filePath) : [];
     if (existingFile && changedRanges !== null && changedRanges.length > 0) {
       const changedScopes = changedReferenceScopes(validNodes, changedRanges, content);
@@ -3215,6 +3216,31 @@ export class ExtractionOrchestrator {
       if (oldEdgesByIdentity.size > 0 || [...oldFailedByIdentity.values()].some((refs) => refs.length > 0)) {
         semanticNoop = false;
       }
+    }
+
+    // When Git cannot provide a trustworthy changed-line range, every current
+    // unresolved reference is retried. Keep an exactly matching parked row and
+    // flip it back to pending in place instead of deleting it and allocating a
+    // replacement row during reindex.
+    if (existingFile && changedRanges === null) {
+      const failedByIdentity = new Map<string, Array<UnresolvedReference & { status: 'pending' | 'failed' }>>();
+      for (const old of existingUnresolvedRefs) {
+        if (old.status !== 'failed' || typeof old.rowId !== 'number') continue;
+        const key = referenceIdentity(old.fromNodeId, old.referenceName, old.referenceKind, old.line, old.column);
+        const group = failedByIdentity.get(key);
+        if (group) group.push(old);
+        else failedByIdentity.set(key, [old]);
+      }
+      const retryIndexes = new Set<number>();
+      refsToStore.forEach((ref, index) => {
+        const key = referenceIdentity(ref.fromNodeId, ref.referenceName, ref.referenceKind, ref.line, ref.column);
+        const old = failedByIdentity.get(key)?.shift();
+        if (!old || typeof old.rowId !== 'number') return;
+        preservedUnresolvedRefIds.add(old.rowId);
+        failedRowsToRetryInPlace.add(old.rowId);
+        retryIndexes.add(index);
+      });
+      refsToStore = refsToStore.filter((_ref, index) => !retryIndexes.has(index));
     }
 
     // Keep byte-for-byte identical pending references in place. The resolver
@@ -3295,13 +3321,39 @@ export class ExtractionOrchestrator {
         if (group) group.push(edge);
         else candidates.set(key, [edge]);
       }
-      const priorNodeIds = new Set(priorNodes.map((node) => node.id));
       for (const { edges } of reusableEdges) for (const edge of edges) {
         const key = edgeMatchKey(edge);
         const group = candidates.get(key);
         if (group) group.push(edge);
         else candidates.set(key, [edge]);
       }
+      const oldNodeById = new Map(priorNodes.map((node) => [node.id, node]));
+      const newNodeById = new Map(validNodes.map((node) => [node.id, node]));
+      for (const row of this.queries.getOutgoingEdgeRowsByFile(filePath)) {
+        const refName = row.edge.metadata?.refName;
+        if (typeof refName !== 'string') continue;
+        const refKind = typeof row.edge.metadata?.refKind === 'string' ? row.edge.metadata.refKind : row.edge.kind;
+        const oldSource = oldNodeById.get(row.edge.source);
+        const sourceId = replacementOf.get(row.edge.source);
+        const newSource = sourceId ? newNodeById.get(sourceId) : undefined;
+        if (!oldSource || !newSource || !sourceId) continue;
+        const shiftedLine = (row.edge.line ?? 0) + newSource.startLine - oldSource.startLine;
+        const ref = validRefs.find((candidate) => candidate.fromNodeId === sourceId &&
+          candidate.referenceName === refName && candidate.referenceKind === refKind &&
+          candidate.line === shiftedLine && candidate.column === (row.edge.column ?? 0));
+        if (!ref) continue;
+        const mappedTarget = replacementOf.get(row.edge.target) ??
+          (oldNodeById.has(row.edge.target) ? undefined : row.edge.target);
+        if (!mappedTarget) continue;
+        const edge: Edge = {
+          ...row.edge, source: sourceId, target: mappedTarget, line: ref.line, column: ref.column,
+        };
+        const key = edgeMatchKey(edge);
+        const group = candidates.get(key);
+        if (group) group.push(edge);
+        else candidates.set(key, [edge]);
+      }
+      const priorNodeIds = new Set(priorNodes.map((node) => node.id));
       for (const row of this.queries.getOutgoingEdgeRowsByFile(filePath)) {
         const mappedSource = replacementOf.get(row.edge.source);
         const mappedTarget = replacementOf.get(row.edge.target) ??
@@ -3370,6 +3422,7 @@ export class ExtractionOrchestrator {
         this.queries.reindexFileNodesInPlace(
           filePath, validNodes, incomingMoves, preservedEdgeIds, preservedUnresolvedRefIds, reindexedOutgoingEdges
         );
+        this.queries.markReferencesPendingByRowIds([...failedRowsToRetryInPlace]);
         this.queries.storeFileBundle({
           nodes: [],
           edges: validEdges,

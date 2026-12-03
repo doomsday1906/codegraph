@@ -1493,10 +1493,9 @@ export class ReferenceResolver {
     // Create edges from resolved references
     const edges = this.createEdges(result.resolved);
 
-    // Insert edges into database
-    if (edges.length > 0) {
-      this.queries.insertEdges(edges);
-    }
+    // Reconcile matching call-site rows in place; only genuinely new or
+    // additional edges allocate new rows.
+    this.queries.reconcileResolutionEdges(edges, unresolvedRefs);
 
     // Clean up resolved refs from unresolved_refs table so metrics are accurate
     if (result.resolved.length > 0) {
@@ -1548,10 +1547,9 @@ export class ReferenceResolver {
   private async persistResolutionResult(result: ResolutionResult, maybeYield: MaybeYield): Promise<number> {
     const PERSIST_CHUNK = 1000;
     const edges = this.createEdges(result.resolved);
-    for (let i = 0; i < edges.length; i += PERSIST_CHUNK) {
-      this.queries.insertEdges(edges.slice(i, i + PERSIST_CHUNK));
-      await maybeYield();
-    }
+    const attempted = [...result.resolved.map((ref) => ref.original), ...result.unresolved];
+    this.queries.reconcileResolutionEdges(edges, attempted);
+    for (let i = 0; i < edges.length; i += PERSIST_CHUNK) await maybeYield();
 
     const resolvedCleanup = ReferenceResolver.partitionResolvedCleanup(result.resolved);
     for (let i = 0; i < resolvedCleanup.rowIds.length; i += PERSIST_CHUNK) {
@@ -2181,10 +2179,9 @@ export class ReferenceResolver {
       const readEdge = edges.some((e) => RESOLUTION_READ_EDGE_KINDS.includes(e.kind));
       let nextInFlight = !readEdge && nextBatch.length > 0 ? beginBatch(nextBatch) : null;
       tLp = Date.now();
-      for (let i = 0; i < edges.length; i += PERSIST_CHUNK) {
-        this.queries.insertEdges(edges.slice(i, i + PERSIST_CHUNK));
-        await maybeYield();
-      }
+      const attempted = [...result.resolved.map((ref) => ref.original), ...result.unresolved];
+      this.queries.reconcileResolutionEdges(edges, attempted);
+      for (let i = 0; i < edges.length; i += PERSIST_CHUNK) await maybeYield();
       lp('insertEdges', tLp);
 
       // NOW fan the next batch out (if not already) — workers see exactly the

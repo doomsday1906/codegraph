@@ -2397,6 +2397,81 @@ export class QueryBuilder {
     })();
   }
 
+  /** Reconcile a resolution pass against prior rows by source-reference identity. */
+  reconcileResolutionEdges(edges: Edge[], attemptedRefs: readonly UnresolvedReference[]): void {
+    const identity = (source: string, name: string, kind: string, line: number, column: number) =>
+      `${source}\0${name}\0${kind}\0${line}\0${column}`;
+    const keyForEdge = (edge: Edge): string | null => {
+      const name = edge.metadata?.refName;
+      if (typeof name !== 'string' || name.length === 0) return null;
+      const kind = typeof edge.metadata?.refKind === 'string' ? edge.metadata.refKind : edge.kind;
+      return identity(edge.source, name, kind, edge.line ?? 0, edge.column ?? 0);
+    };
+    const freshByIdentity = new Map<string, Edge[]>();
+    for (const edge of edges) {
+      const key = keyForEdge(edge);
+      if (!key) continue;
+      const group = freshByIdentity.get(key);
+      if (group) group.push(edge);
+      else freshByIdentity.set(key, [edge]);
+    }
+    const uniqueRefs = new Map<string, UnresolvedReference>();
+    for (const ref of attemptedRefs) {
+      const key = identity(ref.fromNodeId, ref.referenceName, ref.referenceKind, ref.line, ref.column);
+      uniqueRefs.set(key, ref);
+    }
+    const existingByIdentity = new Map<string, number[]>();
+    const refsBySource = new Map<string, Set<string>>();
+    for (const [key, ref] of uniqueRefs) {
+      const keys = refsBySource.get(ref.fromNodeId);
+      if (keys) keys.add(key);
+      else refsBySource.set(ref.fromNodeId, new Set([key]));
+      existingByIdentity.set(key, []);
+    }
+    const sourceIds = [...refsBySource.keys()];
+    for (let i = 0; i < sourceIds.length; i += SQLITE_PARAM_CHUNK_SIZE) {
+      const chunk = sourceIds.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
+      const rows = this.db.prepare(`SELECT * FROM edges WHERE source IN (${chunk.map(() => '?').join(',')})`)
+        .all(...chunk) as EdgeRow[];
+      for (const row of rows) {
+        const edge = rowToEdge(row);
+        const key = keyForEdge(edge);
+        if (key && refsBySource.get(edge.source)?.has(key)) existingByIdentity.get(key)?.push(row.id);
+      }
+    }
+
+    const update = this.db.prepare(`UPDATE OR IGNORE edges
+      SET source = ?, target = ?, kind = ?, metadata = ?, line = ?, col = ?, provenance = ?
+      WHERE id = ?`);
+    const remove = this.db.prepare('DELETE FROM edges WHERE id = ?');
+    const inserts: Edge[] = [];
+    this.db.transaction(() => {
+      for (const [key] of uniqueRefs) {
+        const oldIds = existingByIdentity.get(key) ?? [];
+        const newEdges = freshByIdentity.get(key) ?? [];
+        const paired = Math.min(oldIds.length, newEdges.length);
+        for (let i = 0; i < paired; i++) {
+          const edge = newEdges[i]!;
+          const id = oldIds[i]!;
+          const result = update.run(
+            edge.source, edge.target, edge.kind,
+            edge.metadata == null ? null : JSON.stringify(edge.metadata),
+            edge.line ?? null, edge.column ?? null, edge.provenance ?? null, id
+          );
+          if (Number(result.changes) === 0) remove.run(id);
+        }
+        for (const id of oldIds.slice(paired)) remove.run(id);
+        if (newEdges.length > paired) inserts.push(...newEdges.slice(paired));
+        freshByIdentity.delete(key);
+        existingByIdentity.delete(key);
+      }
+    })();
+    // Defensive handling for generated edges whose original reference isn't in
+    // the attempted list; ordinary resolver outputs all carry one.
+    for (const group of freshByIdentity.values()) inserts.push(...group);
+    if (inserts.length > 0) this.insertEdges(inserts);
+  }
+
   /**
    * Delete all edges from a source node
    */
@@ -4014,6 +4089,18 @@ export class QueryBuilder {
       }
     });
     markMany(refs);
+    return changed;
+  }
+
+  /** Retry failed rows in place so the same unresolved call keeps its row id. */
+  markReferencesPendingByRowIds(rowIds: readonly number[]): number {
+    if (rowIds.length === 0) return 0;
+    let changed = 0;
+    const update = this.db.prepare("UPDATE unresolved_refs SET status = 'pending' WHERE id = ? AND status = 'failed'");
+    const markMany = this.db.transaction((ids: readonly number[]) => {
+      for (const id of ids) changed += Number(update.run(id).changes);
+    });
+    markMany(rowIds);
     return changed;
   }
 

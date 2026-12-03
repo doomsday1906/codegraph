@@ -72,16 +72,50 @@ export class SynthesisStage {
     // cannot be folded). Pass execution/staging above never writes the main WAL.
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const remove = this.db.prepare(this.scope
-        ? `DELETE FROM main.edges WHERE id IN (
-            SELECT e.id FROM main.edges e
-             WHERE COALESCE((CASE WHEN json_valid(e.metadata) THEN json_extract(e.metadata, '$.synthesizedBy') END IS NOT NULL), 0)
-               AND (${this.affectedEdgeSql('e')}) LIMIT 2000
-          )`
-        : `DELETE FROM main.edges WHERE id IN (
-            SELECT id FROM main.edges WHERE ${SYNTHESIZED_EDGE} LIMIT 2000
+      if (this.scope) {
+        // Rebuild the candidate synthesis set in the private overlay, then
+        // publish only its row-level difference. Deleting every affected edge
+        // first rewrote the same 100s of MB of SQLite pages after each merge,
+        // even when most synthesized relationships were unchanged.
+        const removeChanged = this.db.prepare(`DELETE FROM main.edges WHERE id IN (
+          SELECT e.id FROM main.edges e
+           WHERE COALESCE((${SYNTHESIZED_EDGE.replaceAll('metadata', 'e.metadata')}), 0)
+             AND (${this.affectedEdgeSql('e')})
+             AND NOT EXISTS (
+               SELECT 1 FROM temp.synthesis_edges s
+                WHERE s.source = e.source AND s.target = e.target AND s.kind = e.kind
+                  AND IFNULL(s.line, -1) = IFNULL(e.line, -1) AND IFNULL(s.col, -1) = IFNULL(e.col, -1)
+             )
+           LIMIT 2000
+        )`);
+        while (removeChanged.run().changes > 0) await yieldToLoop();
+
+        const updateChanged = this.db.prepare(`UPDATE main.edges AS e
+          SET metadata = (SELECT s.metadata FROM temp.synthesis_edges s
+            WHERE s.source = e.source AND s.target = e.target AND s.kind = e.kind
+              AND IFNULL(s.line, -1) = IFNULL(e.line, -1) AND IFNULL(s.col, -1) = IFNULL(e.col, -1)),
+              provenance = (SELECT s.provenance FROM temp.synthesis_edges s
+            WHERE s.source = e.source AND s.target = e.target AND s.kind = e.kind
+              AND IFNULL(s.line, -1) = IFNULL(e.line, -1) AND IFNULL(s.col, -1) = IFNULL(e.col, -1))
+          WHERE e.id IN (
+            SELECT e2.id FROM main.edges e2
+             WHERE COALESCE((${SYNTHESIZED_EDGE.replaceAll('metadata', 'e2.metadata')}), 0)
+               AND (${this.affectedEdgeSql('e2')})
+               AND EXISTS (
+                 SELECT 1 FROM temp.synthesis_edges s
+                  WHERE s.source = e2.source AND s.target = e2.target AND s.kind = e2.kind
+                    AND IFNULL(s.line, -1) = IFNULL(e2.line, -1) AND IFNULL(s.col, -1) = IFNULL(e2.col, -1)
+                    AND (s.metadata IS NOT e2.metadata OR s.provenance IS NOT e2.provenance)
+               )
+             LIMIT 2000
           )`);
-      while (remove.run().changes > 0) await yieldToLoop();
+        while (updateChanged.run().changes > 0) await yieldToLoop();
+      } else {
+        const remove = this.db.prepare(`DELETE FROM main.edges WHERE id IN (
+          SELECT id FROM main.edges WHERE ${SYNTHESIZED_EDGE} LIMIT 2000
+        )`);
+        while (remove.run().changes > 0) await yieldToLoop();
+      }
       const insert = this.db.prepare(`INSERT OR IGNORE INTO main.edges
         (source, target, kind, metadata, line, col, provenance)
         SELECT source, target, kind, metadata, line, col, provenance

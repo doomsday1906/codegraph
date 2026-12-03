@@ -30,6 +30,7 @@ export interface SqliteDatabase {
   exec(sql: string): void;
   pragma(str: string, options?: { simple?: boolean }): any;
   transaction<T>(fn: (...args: any[]) => T): (...args: any[]) => T;
+  transactionAsync?<T>(fn: () => Promise<T>): Promise<T>;
   close(): void;
   readonly open: boolean;
   /** Undefined on a runtime without `isTransaction`; callers must then not memoize. */
@@ -180,6 +181,30 @@ class NodeSqliteAdapter implements SqliteDatabase {
         throw error;
       }
     };
+  }
+
+  /** Hold one transaction across an async orchestration phase on this connection. */
+  async transactionAsync<T>(fn: () => Promise<T>): Promise<T> {
+    if (this._txDepth > 0) {
+      this._txDepth++;
+      try {
+        return await fn();
+      } finally {
+        this._txDepth--;
+      }
+    }
+    this._db.exec('BEGIN');
+    this._txDepth = 1;
+    try {
+      const result = await fn();
+      this._db.exec('COMMIT');
+      this._txDepth = 0;
+      return result;
+    } catch (error) {
+      try { this._db.exec('ROLLBACK'); } catch { /* preserve the original failure */ }
+      this._txDepth = 0;
+      throw error;
+    }
   }
 
   close(): void {

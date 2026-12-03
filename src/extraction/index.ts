@@ -73,6 +73,10 @@ function gitChangedLineRanges(rootDir: string, baseCommit: string, filePath: str
     });
     const ranges: ChangedLineRange[] = [];
     for (const line of diff.split('\n')) {
+      if (line.startsWith('-') && !line.startsWith('---')) {
+        const removed = line.slice(1).trim();
+        if (removed.length > 0 && !/^(#|\/\/|\/\*|\*|\*\/|<!--|-->)/.test(removed)) return null;
+      }
       const match = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(line);
       if (!match) continue;
       const startLine = Math.max(1, Number(match[1]));
@@ -82,6 +86,25 @@ function gitChangedLineRanges(rootDir: string, baseCommit: string, filePath: str
     return ranges.length > 0 ? ranges : null;
   } catch {
     return null;
+  }
+}
+
+/** True only when every added and removed source line is blank or a comment. */
+function gitDiffIsCommentOnly(rootDir: string, baseCommit: string, filePath: string): boolean {
+  try {
+    const diff = execFileSync('git', ['diff', '--no-ext-diff', '--no-color', '--unified=0', baseCommit, '--', filePath], {
+      cwd: rootDir, encoding: 'utf-8', timeout: 10000, maxBuffer: 10 * 1024 * 1024,
+      stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+    });
+    for (const line of diff.split('\n')) {
+      if ((!line.startsWith('+') && !line.startsWith('-')) || line.startsWith('+++') || line.startsWith('---')) continue;
+      const source = line.slice(1).trim();
+      if (source.length === 0 || /^(#|\/\/|\/\*|\*|\*\/|<!--|-->)/.test(source)) continue;
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -114,6 +137,66 @@ function changedReferenceScopes(
 
 function referenceIdentity(fromNodeId: string, name: string, kind: string, line: number, column: number): string {
   return `${fromNodeId}\0${name}\0${kind}\0${line}\0${column}`;
+}
+
+function stableValue(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableValue).join(',')}]`;
+  if (value && typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b));
+    return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${stableValue(item)}`).join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'undefined';
+}
+
+function sameNodeGraph(existing: Node[], incoming: Node[]): boolean {
+  if (existing.length !== incoming.length) return false;
+  const byId = new Map(existing.map((node) => [node.id, node]));
+  return incoming.every((node) => {
+    const old = byId.get(node.id);
+    if (!old) return false;
+    const normalizeNode = (value: Node): Record<string, unknown> => {
+      const normalized: Record<string, unknown> = { ...value };
+      delete normalized.updatedAt;
+      for (const key of ['docstring', 'signature', 'visibility', 'decorators', 'typeParameters', 'returnType']) {
+        if (normalized[key] == null) delete normalized[key];
+      }
+      for (const key of ['isExported', 'isAsync', 'isStatic', 'isAbstract']) normalized[key] = !!normalized[key];
+      return normalized;
+    };
+    const oldGraph = normalizeNode(old);
+    const newGraph = normalizeNode(node);
+    // A file node spans the whole source file, so a trailing comment can
+    // extend its range while leaving every symbol and relationship intact.
+    if (node.kind === 'file') {
+      delete (oldGraph as Partial<Node>).endLine;
+      delete (newGraph as Partial<Node>).endLine;
+    }
+    return stableValue(oldGraph) === stableValue(newGraph);
+  });
+}
+
+function containsParserEdges(existing: Edge[], incoming: Edge[]): boolean {
+  // Resolution and synthesis edges share the same old schema rows as parser
+  // edges in older indexes, so compare the complete newly parsed set as a
+  // multiset subset. The comment-only diff guard proves no parser edge was
+  // removed by this edit; retaining extra existing dynamic edges is correct.
+  const counts = new Map<string, number>();
+  for (const edge of existing) counts.set(storedEdgeIdentity(edge), (counts.get(storedEdgeIdentity(edge)) ?? 0) + 1);
+  for (const edge of incoming) {
+    const k = storedEdgeIdentity(edge);
+    const count = counts.get(k) ?? 0;
+    if (count === 0) return false;
+    if (count === 1) counts.delete(k);
+    else counts.set(k, count - 1);
+  }
+  return true;
+}
+
+function storedEdgeIdentity(edge: Edge): string {
+  return stableValue({
+    source: edge.source, target: edge.target, kind: edge.kind, metadata: edge.metadata,
+    line: edge.line, column: edge.column,
+  });
 }
 
 // PARSER_RESET_INTERVAL moved to parse-worker.ts (runs in worker thread)
@@ -2836,7 +2919,8 @@ export class ExtractionOrchestrator {
     relativePath: string,
     changedRanges: readonly ChangedLineRange[] | null = null,
     onResolutionReuse?: (filePath: string) => void,
-    onSemanticNoop?: (filePath: string) => void
+    onSemanticNoop?: (filePath: string) => void,
+    commentOnlyChanged = false
   ): Promise<ExtractionResult> {
     // Indexing read: follow in-root symlinks (the `../` guard still applies), #935.
     const fullPath = validatePathWithinRoot(this.rootDir, relativePath, { allowSymlinkEscape: true });
@@ -2880,7 +2964,7 @@ export class ExtractionOrchestrator {
       };
     }
 
-    return this.indexFileWithContent(relativePath, content, stats, changedRanges, onResolutionReuse, onSemanticNoop);
+    return this.indexFileWithContent(relativePath, content, stats, changedRanges, onResolutionReuse, onSemanticNoop, commentOnlyChanged);
   }
 
   /**
@@ -2893,7 +2977,8 @@ export class ExtractionOrchestrator {
     stats: fs.Stats,
     changedRanges: readonly ChangedLineRange[] | null = null,
     onResolutionReuse?: (filePath: string) => void,
-    onSemanticNoop?: (filePath: string) => void
+    onSemanticNoop?: (filePath: string) => void,
+    commentOnlyChanged = false
   ): Promise<ExtractionResult> {
     // Prevent `../` traversal; follow in-root symlinks like the directory walk (#935).
     const fullPath = validatePathWithinRoot(this.rootDir, relativePath, { allowSymlinkEscape: true });
@@ -2948,7 +3033,7 @@ export class ExtractionOrchestrator {
     const result = extractFromSource(relativePath, content, language, frameworkNames);
 
     // Store in database
-    await this.storeExtractionResult(relativePath, content, language, stats, result, createYielder(), changedRanges, onResolutionReuse, onSemanticNoop);
+    await this.storeExtractionResult(relativePath, content, language, stats, result, createYielder(), changedRanges, onResolutionReuse, onSemanticNoop, commentOnlyChanged);
 
     return result;
   }
@@ -2991,7 +3076,8 @@ export class ExtractionOrchestrator {
     onYield?: MaybeYield,
     changedRanges: readonly ChangedLineRange[] | null = null,
     onResolutionReuse?: (filePath: string) => void,
-    onSemanticNoop?: (filePath: string) => void
+    onSemanticNoop?: (filePath: string) => void,
+    commentOnlyChanged = false
   ): Promise<void> {
     // A kernel result can arrive as an undecoded buffer transport (empty
     // node/edge arrays, tables riding in kernelBuffers). Decode it before
@@ -3074,11 +3160,14 @@ export class ExtractionOrchestrator {
     let semanticNoop = false;
     const reusableEdges: Array<{ ref: UnresolvedReference; edges: Edge[] }> = [];
     const reusableFailedRefs: UnresolvedReference[] = [];
+    const failedRefsToReinsert: UnresolvedReference[] = [];
+    const preservedUnresolvedRefIds = new Set<number>();
+    const existingUnresolvedRefs = existingFile ? this.queries.getFileUnresolvedReferences(filePath) : [];
     if (existingFile && changedRanges !== null && changedRanges.length > 0) {
       const changedScopes = changedReferenceScopes(validNodes, changedRanges, content);
       const sourceNodeById = new Map(validNodes.map((node) => [node.id, node]));
       const oldFailedByIdentity = new Map<string, UnresolvedReference[]>();
-      for (const oldRef of this.queries.getFileUnresolvedReferences(filePath)) {
+      for (const oldRef of existingUnresolvedRefs) {
         if (oldRef.status !== 'failed') continue;
         const key = referenceIdentity(oldRef.fromNodeId, oldRef.referenceName, oldRef.referenceKind, oldRef.line, oldRef.column);
         const entries = oldFailedByIdentity.get(key);
@@ -3114,12 +3203,53 @@ export class ExtractionOrchestrator {
           continue;
         }
         const failed = oldFailedByIdentity.get(key)?.shift();
-        if (failed) reusableFailedRefs.push(ref);
+        if (failed) {
+          reusableFailedRefs.push(ref);
+          if (typeof failed.rowId === 'number') preservedUnresolvedRefIds.add(failed.rowId);
+          else failedRefsToReinsert.push(ref);
+        }
         else pending.push(ref);
       }
       refsToStore = pending;
       semanticNoop = !changedScopes.all && changedScopes.scopes.length === 0 && pending.length === 0;
+      if (oldEdgesByIdentity.size > 0 || [...oldFailedByIdentity.values()].some((refs) => refs.length > 0)) {
+        semanticNoop = false;
+      }
     }
+
+    // Keep byte-for-byte identical pending references in place. The resolver
+    // reads the changed files' pending rows after extraction, so deleting and
+    // reinserting all of them only dirties the same SQLite pages twice.
+    const pendingByIdentity = new Map<string, Array<UnresolvedReference & { status: 'pending' | 'failed' }>>();
+    for (const ref of existingUnresolvedRefs) {
+      if (ref.status !== 'pending' || typeof ref.rowId !== 'number') continue;
+      const identity = referenceIdentity(ref.fromNodeId, ref.referenceName, ref.referenceKind, ref.line, ref.column);
+      const rows = pendingByIdentity.get(identity);
+      if (rows) rows.push(ref);
+      else pendingByIdentity.set(identity, [ref]);
+    }
+    const preservedPendingCounts = new Map<string, number>();
+    for (const ref of refsToStore) {
+      const identity = referenceIdentity(ref.fromNodeId, ref.referenceName, ref.referenceKind, ref.line, ref.column);
+      const rows = pendingByIdentity.get(identity);
+      const index = rows?.findIndex((old) => stableValue(old.candidates ?? null) === stableValue(ref.candidates ?? null)) ?? -1;
+      if (index < 0 || !rows) continue;
+      const [old] = rows.splice(index, 1);
+      if (typeof old?.rowId === 'number') {
+        preservedUnresolvedRefIds.add(old.rowId);
+        const candidateIdentity = `${identity}\0${stableValue(ref.candidates ?? null)}`;
+        preservedPendingCounts.set(candidateIdentity, (preservedPendingCounts.get(candidateIdentity) ?? 0) + 1);
+      }
+    }
+    refsToStore = refsToStore.filter((ref) => {
+      const identity = referenceIdentity(ref.fromNodeId, ref.referenceName, ref.referenceKind, ref.line, ref.column);
+      const candidateIdentity = `${identity}\0${stableValue(ref.candidates ?? null)}`;
+      const count = preservedPendingCounts.get(candidateIdentity) ?? 0;
+      if (count === 0) return true;
+      if (count === 1) preservedPendingCounts.delete(candidateIdentity);
+      else preservedPendingCounts.set(candidateIdentity, count - 1);
+      return false;
+    });
 
     const publishReferenceReuse = (): void => {
       const targetIds = reusableEdges.flatMap(({ edges }) => edges.map((edge) => edge.target));
@@ -3131,7 +3261,7 @@ export class ExtractionOrchestrator {
         else refsToRetry.push(group.ref);
       }
       if (edgesToInsert.length > 0) this.queries.insertEdges(edgesToInsert);
-      if (reusableFailedRefs.length > 0) this.queries.insertUnresolvedRefsBatch(reusableFailedRefs, 'failed');
+      if (failedRefsToReinsert.length > 0) this.queries.insertUnresolvedRefsBatch(failedRefsToReinsert, 'failed');
       if (refsToRetry.length > 0) this.queries.insertUnresolvedRefsBatch(refsToRetry);
       if (edgesToInsert.length > 0 || reusableFailedRefs.length > 0) onResolutionReuse?.(filePath);
       if (semanticNoop && refsToRetry.length === 0) onSemanticNoop?.(filePath);
@@ -3150,6 +3280,47 @@ export class ExtractionOrchestrator {
       validNodes.length <= STORE_CHUNK &&
       validEdges.length <= STORE_CHUNK &&
       validRefs.length <= STORE_CHUNK;
+    const preservedEdgeIds = new Set<number>();
+    if (existingFile) {
+      const keepKeys = new Set(validEdges.map(storedEdgeIdentity));
+      for (const group of reusableEdges) for (const edge of group.edges) keepKeys.add(storedEdgeIdentity(edge));
+      for (const row of this.queries.getOutgoingEdgeRowsByFile(filePath)) {
+        if (keepKeys.has(storedEdgeIdentity(row.edge))) preservedEdgeIds.add(row.edgeId);
+      }
+    }
+    if (fitsOneChunk && existingFile && semanticNoop && commentOnlyChanged && refsToStore.length === 0) {
+      const oldNodes = this.queries.getNodesByFile(filePath);
+      const oldEdges = oldNodes.flatMap((node) => this.queries.getOutgoingEdges(node.id));
+      const unresolved = this.queries.getFileUnresolvedReferences(filePath);
+      const onlyFailedRefsExpected = unresolved.every((ref) => ref.status === 'failed') &&
+        unresolved.length === reusableFailedRefs.length;
+      if (sameNodeGraph(oldNodes, validNodes) && containsParserEdges(oldEdges, validEdges) && onlyFailedRefsExpected) {
+        // A comment or whitespace edit can change the file hash while leaving
+        // every symbol and relationship intact. Update only changed node
+        // columns plus the file record; preserve edges, unresolved refs and
+        // synthesis-input rows. This path is deliberately guarded by graph
+        // equality; uncertain cases use the ordinary reindex path below.
+        const file: FileRecord = {
+          path: filePath,
+          contentHash,
+          language,
+          size: stats.size,
+          modifiedAt: stats.mtimeMs,
+          indexedAt: Date.now(),
+          nodeCount: result.nodes.length,
+          errors: result.errors.length > 0 ? result.errors : undefined,
+          generated,
+        };
+        this.queries.runInTransaction(() => {
+          this.queries.updateExistingNodesInPlace(validNodes);
+          this.queries.upsertFile(file);
+          if (reusableEdges.length > 0 || reusableFailedRefs.length > 0) onResolutionReuse?.(filePath);
+          onSemanticNoop?.(filePath);
+        });
+        if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-write] sync-file-metadata-only: ${filePath}`);
+        return;
+      }
+    }
     if (fitsOneChunk && existingFile) {
       // Re-index in place: other files' edges into this one stay where they
       // are, or are re-pointed, instead of being cascade-deleted and
@@ -3169,7 +3340,7 @@ export class ExtractionOrchestrator {
       });
       this.queries.runInTransaction(() => {
         this.queries.deleteFileRecord(filePath);
-        this.queries.reindexFileNodesInPlace(filePath, validNodes, incomingMoves);
+        this.queries.reindexFileNodesInPlace(filePath, validNodes, incomingMoves, preservedEdgeIds, preservedUnresolvedRefIds);
         this.queries.storeFileBundle({
           nodes: [],
           edges: validEdges,
@@ -3664,7 +3835,8 @@ export class ExtractionOrchestrator {
       });
 
       const changedRanges = referenceDiffBase ? gitChangedLineRanges(this.rootDir, referenceDiffBase, filePath) : null;
-      const result = await this.indexFile(filePath, changedRanges, onResolutionReuse, onSemanticNoop);
+      const commentOnlyChanged = referenceDiffBase ? gitDiffIsCommentOnly(this.rootDir, referenceDiffBase, filePath) : false;
+      const result = await this.indexFile(filePath, changedRanges, onResolutionReuse, onSemanticNoop, commentOnlyChanged);
       if (result.errors.some(e => e.severity === 'error')) failedFilePaths.push(filePath);
       nodesUpdated += result.nodes.length;
 

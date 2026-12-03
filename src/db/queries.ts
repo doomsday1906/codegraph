@@ -632,6 +632,11 @@ export class QueryBuilder {
     return this.db.transaction(fn)();
   }
 
+  runInTransactionAsync<T>(fn: () => Promise<T>): Promise<T> {
+    if (!this.db.transactionAsync) throw new Error('SQLite backend does not support async transactions');
+    return this.db.transactionAsync(fn);
+  }
+
   /**
    * Store one file's whole extraction bundle — nodes, edges, unresolved refs,
    * and the file record — in a SINGLE transaction. The bulk-index path calls
@@ -794,12 +799,26 @@ export class QueryBuilder {
   reindexFileNodesInPlace(
     filePath: string,
     nodes: Node[],
-    incomingMoves: ReadonlyArray<{ edgeId: number; from: string; target: string | null }>
+    incomingMoves: ReadonlyArray<{ edgeId: number; from: string; target: string | null }>,
+    preservedEdgeIds: ReadonlySet<number> = new Set(),
+    preservedUnresolvedRefIds: ReadonlySet<number> = new Set()
   ): void {
     const fileNodes = `SELECT id FROM nodes WHERE file_path = ?`;
-    this.db.prepare(`DELETE FROM edges WHERE source IN (${fileNodes})`).run(filePath);
-    this.db.prepare(`DELETE FROM edges WHERE kind = 'contains' AND target IN (${fileNodes})`).run(filePath);
-    this.db.prepare(`DELETE FROM unresolved_refs WHERE from_node_id IN (${fileNodes})`).run(filePath);
+    const edgePreserve = preservedEdgeIds.size > 0
+      ? ' AND id NOT IN (SELECT CAST(value AS INTEGER) FROM json_each(?))'
+      : '';
+    this.db.prepare(`DELETE FROM edges WHERE source IN (${fileNodes})${edgePreserve}`)
+      .run(...(preservedEdgeIds.size > 0
+        ? [filePath, JSON.stringify([...preservedEdgeIds])]
+        : [filePath]));
+    this.db.prepare(`DELETE FROM edges WHERE kind = 'contains' AND target IN (${fileNodes}) AND source NOT IN (${fileNodes})`).run(filePath, filePath);
+    const refsPreserve = preservedUnresolvedRefIds.size > 0
+      ? ' AND id NOT IN (SELECT CAST(value AS INTEGER) FROM json_each(?))'
+      : '';
+    this.db.prepare(`DELETE FROM unresolved_refs WHERE from_node_id IN (${fileNodes})${refsPreserve}`)
+      .run(...(preservedUnresolvedRefIds.size > 0
+        ? [filePath, JSON.stringify([...preservedUnresolvedRefIds])]
+        : [filePath]));
 
     const existing = new Map<string, NodeRow>();
     for (const row of this.db.prepare('SELECT * FROM nodes WHERE file_path = ?').all(filePath) as NodeRow[]) {
@@ -854,6 +873,42 @@ export class QueryBuilder {
     for (const id of gone) {
       this.nodeCache.delete(id);
       deleteNode.run(id);
+    }
+  }
+
+  /** All outgoing edge rows for a file, including stable row ids for diffing. */
+  getOutgoingEdgeRowsByFile(filePath: string): Array<{ edgeId: number; edge: Edge }> {
+    const rows = this.db.prepare(
+      'SELECT e.* FROM edges e JOIN nodes n ON n.id = e.source WHERE n.file_path = ?'
+    ).all(filePath) as EdgeRow[];
+    return rows.map((row) => ({ edgeId: row.id, edge: rowToEdge(row) }));
+  }
+
+  /** Update changed node columns without touching any edges or ref rows. */
+  updateExistingNodesInPlace(nodes: Node[]): void {
+    if (nodes.length === 0) return;
+    const existing = new Map<string, NodeRow>();
+    for (const row of this.db.prepare(
+      `SELECT * FROM nodes WHERE id IN (${nodes.map(() => '?').join(',')})`
+    ).all(...nodes.map((node) => node.id)) as NodeRow[]) existing.set(row.id, row);
+    const now = Date.now();
+    for (const node of nodes) {
+      const old = existing.get(node.id);
+      if (!old) throw new Error(`Cannot update missing node ${node.id} in place`);
+      const values = nodeRowValues(node);
+      const changed: string[] = [];
+      const params: unknown[] = [];
+      for (let columnIndex = 1; columnIndex < NODE_COLUMNS.length - 1; columnIndex++) {
+        const column = NODE_COLUMNS[columnIndex]!;
+        if ((old as unknown as Record<string, unknown>)[column] !== values[columnIndex]) {
+          changed.push(`${column} = ?`);
+          params.push(values[columnIndex]);
+        }
+      }
+      if (changed.length === 0) continue;
+      this.nodeCache.delete(node.id);
+      this.db.prepare(`UPDATE nodes SET ${changed.join(', ')}, updated_at = ? WHERE id = ?`)
+        .run(...params, node.updatedAt ?? now, node.id);
     }
   }
 

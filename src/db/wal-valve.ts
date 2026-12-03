@@ -194,6 +194,22 @@ export class WalCheckpointValve {
    * header comment for why a single pass is not enough on a saturated disk.
    */
   backpressure(): Promise<void> | null {
+    if (this.db.getDb().inTransaction === true) {
+      const walBytes = this.db.getWalSizeBytes();
+      const growth = this.growthBytes();
+      if (walBytes > this.fileCapBytes || growth > this.hardBytes) {
+        throw new WalValveAbortError(
+          `Uncheckpointable write transaction reached the WAL cap ` +
+            `(wal=${this.mb(walBytes)}, growth=${this.mb(growth)}, ` +
+            `fileCap=${this.mb(this.fileCapBytes)}, hard=${this.mb(this.hardBytes)}). ` +
+            `Rolling back the transaction to avoid unbounded disk growth.`,
+          { walBytes, fileCapBytes: this.fileCapBytes, hardBytes: this.hardBytes }
+        );
+      }
+      // A PASSIVE checkpoint cannot fold uncommitted frames; keep checking the
+      // existing cap at each file boundary and fold after the transaction.
+      return null;
+    }
     if (this.pause) return this.pause;
     // Two independent triggers:
     //  - growth: un-backfilled BACKLOG past the hard cap (the original valve).

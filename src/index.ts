@@ -818,6 +818,16 @@ export class CodeGraph {
    *
    * Uses a mutex to prevent concurrent indexing operations.
    */
+  private readProcessWriteBytes(): number | null {
+    try {
+      const line = fs.readFileSync('/proc/self/io', 'utf8').split('\n').find((entry) => entry.startsWith('write_bytes:'));
+      const value = line ? Number(line.slice('write_bytes:'.length).trim()) : NaN;
+      return Number.isFinite(value) ? value : null;
+    } catch {
+      return null;
+    }
+  }
+
   async sync(options: IndexOptions = {}): Promise<SyncResult> {
     return this.indexMutex.withLock(async () => {
       try {
@@ -926,6 +936,18 @@ export class CodeGraph {
             syncPaths = candidates;
           }
         }
+        let writeBytesCheckpoint = process.env.CODEGRAPH_SYNTH_TIMINGS ? this.readProcessWriteBytes() : null;
+        if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
+          console.error(`[phase-write] sync-start: pid=${process.pid} bytes=${writeBytesCheckpoint ?? 'unavailable'}`);
+        }
+        const logSyncWriteDelta = (phase: string): void => {
+          if (!process.env.CODEGRAPH_SYNTH_TIMINGS) return;
+          const next = this.readProcessWriteBytes();
+          if (writeBytesCheckpoint !== null && next !== null) {
+            console.error(`[phase-write] ${phase}: ${Math.max(0, next - writeBytesCheckpoint)} bytes`);
+          }
+          writeBytesCheckpoint = next;
+        };
         // An interrupted index may have absorbed its changed files before
         // resolution/synthesis. Detect those orphans BEFORE this sync adds refs.
         const synthesisNeedsFullRefresh = this.queries.getMetadata('synthesis_pending') === '1' ||
@@ -935,23 +957,32 @@ export class CodeGraph {
         const resolutionReusedFiles = new Set<string>();
         const semanticNoopFiles = new Set<string>();
         if (refreshSynthesis) this.queries.setMetadata('synthesis_pending', '1');
-        const result = await this.orchestrator.sync(options.onProgress, fullReconcile ? undefined : syncPaths, backpressure,
-          (filePath, content) => {
-            const synthesisAffected = this.queries.hasSynthesizedEdgesTouchingFile(filePath) ||
-              this.queries.wasSynthesisInput(filePath) ||
-              (content !== undefined && hasSynthesisPattern(filePath, content));
-            if (synthesisAffected) changedSynthesisFiles.add(filePath);
-            if (!refreshSynthesis && synthesisAffected) {
-              refreshSynthesis = true;
-              this.queries.setMetadata('synthesis_pending', '1');
-            }
-          }, completeGitSync, completeGitSync && gitState.stamp ? gitState.stamp : undefined,
-          (filePath) => resolutionReusedFiles.add(filePath),
-          (filePath) => semanticNoopFiles.add(filePath));
+        const result = await this.queries.runInTransactionAsync(async () => {
+          const synced = await this.orchestrator.sync(options.onProgress, fullReconcile ? undefined : syncPaths, backpressure,
+            (filePath, content) => {
+              const synthesisAffected = this.queries.hasSynthesizedEdgesTouchingFile(filePath) ||
+                this.queries.wasSynthesisInput(filePath) ||
+                (content !== undefined && hasSynthesisPattern(filePath, content));
+              if (synthesisAffected) changedSynthesisFiles.add(filePath);
+              if (!refreshSynthesis && synthesisAffected) {
+                refreshSynthesis = true;
+                this.queries.setMetadata('synthesis_pending', '1');
+              }
+            }, completeGitSync, completeGitSync && gitState.stamp ? gitState.stamp : undefined,
+            (filePath) => resolutionReusedFiles.add(filePath),
+            (filePath) => semanticNoopFiles.add(filePath));
+          // The last file can cross the limit without another loop iteration.
+          // Check while rollback is still possible; checkpoint after COMMIT.
+          const finalBackpressure = backpressure?.();
+          if (finalBackpressure) await finalBackpressure;
+          return synced;
+        });
+        logSyncWriteDelta('sync-extract-store');
         // Fold the store phase's WAL BEFORE the post-store reads below
         // (resolution reads on the main thread) — same rationale as
         // indexAll's fold between store and resolution.
         if (walValve) await walValve.foldNow();
+        logSyncWriteDelta('sync-store-wal-fold');
 
         // Cross-file finalization (e.g. NestJS RouterModule prefixes). Run on
         // every sync that touched files so edits to `app.module.ts` propagate
@@ -989,6 +1020,7 @@ export class CodeGraph {
             // daemon past its liveness watchdog, which kills it mid-pass and leaves
             // the refs pending for every later daemon to restart.
             await this.resolver.resolveAndPersistListYielding(unresolvedRefs);
+            logSyncWriteDelta('sync-changed-file-resolution');
             options.onProgress?.({
               phase: 'resolving',
               current: unresolvedRefs.length,
@@ -1015,6 +1047,7 @@ export class CodeGraph {
                 total: retryable.length,
               });
               await this.resolver.resolveAndPersistListYielding(retryable);
+              logSyncWriteDelta('sync-failed-reference-retry');
               options.onProgress?.({
                 phase: 'resolving',
                 current: retryable.length,
@@ -1050,6 +1083,7 @@ export class CodeGraph {
               backpressure,
               false
             );
+            logSyncWriteDelta('sync-batched-resolution');
           }
         }
 
@@ -1072,6 +1106,7 @@ export class CodeGraph {
             result.definitionDelta,
             (result.changedFilePaths ?? []).filter((filePath) => !resolutionReusedFiles.has(filePath))
           );
+          logSyncWriteDelta('sync-rebind');
           if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
             console.error(
               `[phase-timing] sync-rebind: ${Date.now() - tRebind}ms (${result.definitionDelta.length} changed names, ${rebound} edges re-opened)`
@@ -1121,6 +1156,7 @@ export class CodeGraph {
             backpressure,
             false
           );
+          logSyncWriteDelta('sync-orphan-resolution');
           result.pendingRefsProcessed = recovery.stats.total;
           result.pendingRefsResolved = recovery.stats.resolved;
           result.pendingRefsUnresolved = recovery.stats.unresolved;
@@ -1134,6 +1170,7 @@ export class CodeGraph {
           // Same lifecycle for `this.<member>` callback registrations whose
           // member is inherited from a supertype (#808).
           await this.resolver.resolveDeferredThisMemberRefs();
+          logSyncWriteDelta('sync-chained-resolution');
         }
 
         if (
@@ -1148,7 +1185,7 @@ export class CodeGraph {
         if (refreshSynthesis) {
           let synthesisScope: { filePaths: string[]; names: string[] } | undefined;
           const names = [...new Set(result.definitionDelta ?? [])];
-          if (!synthesisNeedsFullRefresh && changedSynthesisFiles.size > 0 && names.length <= 500) {
+          if (!synthesisNeedsFullRefresh && changedSynthesisFiles.size > 0) {
             const filePaths = new Set(this.queries.getSynthesisAffectedFiles([...changedSynthesisFiles], names));
             if (names.length > 0) {
               for (const ref of this.queries.getRetryableFailedReferences(names)) {
@@ -1156,14 +1193,20 @@ export class CodeGraph {
               }
               for (const edge of this.queries.getResolutionEdgesByTargetName(names)) filePaths.add(edge.sourceFilePath);
             }
-            // If one edit fans into most of the index, the full pass is the
-            // simpler exact path. Keep the incremental path bounded to a local
-            // region that can be regenerated without scanning unrelated files.
-            if (filePaths.size <= 500) synthesisScope = { filePaths: [...filePaths], names };
+            // Keep synthesis scoped to rows connected to changed files and
+            // definitions, even when a large change set fans into many files.
+            // The old arbitrary 500-name/file cutoffs silently switched to a
+            // whole-graph rebuild, making lane catch-up rewrite the entire
+            // synthesized edge set.
+            synthesisScope = { filePaths: [...filePaths], names };
+          }
+          if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
+            console.error(`[phase-timing] sync-synthesis-scope: ${synthesisScope ? 'scoped' : 'full'} (${synthesisScope?.filePaths.length ?? 0} files, ${synthesisScope?.names.length ?? 0} names)`);
           }
           await this.resolver.refreshSynthesis(this.db.getPath(), (done, total) => {
             options.onProgress?.({ phase: 'linking', current: done, total });
           }, backpressure, synthesisScope);
+          logSyncWriteDelta('sync-synthesis');
           this.queries.setMetadata('synthesis_pending', '0');
         }
 
@@ -1171,6 +1214,7 @@ export class CodeGraph {
         // Off-thread — see indexAll's call site.
         if (filesChanged || result.filesRemoved > 0 || orphanCount > 0 || refreshSynthesis) {
           await this.db.runMaintenance();
+          logSyncWriteDelta('sync-maintenance');
         }
 
         // Heal the segment vocabulary on indexes built before the table
@@ -1182,6 +1226,7 @@ export class CodeGraph {
         try {
           if (vocabWasEmpty && this.queries.getNodeAndEdgeCount().nodes > 0) {
             await this.rebuildNameSegmentVocab();
+            logSyncWriteDelta('sync-name-vocabulary');
           }
         } catch { /* vocab is advisory — never fail a sync over it */ }
 
@@ -1193,6 +1238,7 @@ export class CodeGraph {
         }
 
         this.orchestrator.finishGitIndexState(gitState, fullReconcile, result.failedFilePaths, completeGitSync);
+        logSyncWriteDelta('sync-final-state');
 
         if (fullReconcile && result.filesChecked > 0) this.pendingFullReconcile = false;
         return result;

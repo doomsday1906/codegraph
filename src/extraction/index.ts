@@ -3136,7 +3136,7 @@ export class ExtractionOrchestrator {
     const crossFileIncomingEdges = existingFile
       ? this.queries.getCrossFileIncomingEdgesWithTarget(filePath)
       : [];
-    const priorNodes = crossFileIncomingEdges.length > 0
+    const priorNodes = existingFile
       ? this.queries.getNodeIdentitiesByFile(filePath)
       : [];
 
@@ -3281,11 +3281,40 @@ export class ExtractionOrchestrator {
       validEdges.length <= STORE_CHUNK &&
       validRefs.length <= STORE_CHUNK;
     const preservedEdgeIds = new Set<number>();
+    const reindexedOutgoingEdges: Array<{ edgeId: number; edge: Edge }> = [];
     if (existingFile) {
-      const keepKeys = new Set(validEdges.map(storedEdgeIdentity));
-      for (const group of reusableEdges) for (const edge of group.edges) keepKeys.add(storedEdgeIdentity(edge));
+      const replacementOf = pairReindexedNodes(priorNodes, validNodes);
+      const edgeMatchKey = (edge: Edge): string => stableValue({
+        source: edge.source, target: edge.target, kind: edge.kind,
+        metadata: edge.metadata, provenance: edge.provenance,
+      });
+      const candidates = new Map<string, Edge[]>();
+      for (const edge of validEdges) {
+        const key = edgeMatchKey(edge);
+        const group = candidates.get(key);
+        if (group) group.push(edge);
+        else candidates.set(key, [edge]);
+      }
+      const priorNodeIds = new Set(priorNodes.map((node) => node.id));
+      for (const { edges } of reusableEdges) for (const edge of edges) {
+        const key = edgeMatchKey(edge);
+        const group = candidates.get(key);
+        if (group) group.push(edge);
+        else candidates.set(key, [edge]);
+      }
       for (const row of this.queries.getOutgoingEdgeRowsByFile(filePath)) {
-        if (keepKeys.has(storedEdgeIdentity(row.edge))) preservedEdgeIds.add(row.edgeId);
+        const mappedSource = replacementOf.get(row.edge.source);
+        const mappedTarget = replacementOf.get(row.edge.target) ??
+          (priorNodeIds.has(row.edge.target) ? undefined : row.edge.target);
+        if (!mappedSource || !mappedTarget) continue;
+        const key = edgeMatchKey({ ...row.edge, source: mappedSource, target: mappedTarget });
+        const group = candidates.get(key);
+        const incoming = group?.shift();
+        if (!incoming) continue;
+        preservedEdgeIds.add(row.edgeId);
+        if (storedEdgeIdentity(row.edge) !== storedEdgeIdentity(incoming)) {
+          reindexedOutgoingEdges.push({ edgeId: row.edgeId, edge: incoming });
+        }
       }
     }
     if (fitsOneChunk && existingFile && semanticNoop && commentOnlyChanged && refsToStore.length === 0) {
@@ -3326,9 +3355,7 @@ export class ExtractionOrchestrator {
       // are, or are re-pointed, instead of being cascade-deleted and
       // re-inserted — the same end state as deleteFile + reattach, without
       // rewriting index pages all over the graph (see reindexFileNodesInPlace).
-      const replacementOf = crossFileIncomingEdges.length > 0
-        ? pairReindexedNodes(priorNodes, validNodes)
-        : new Map<string, string>();
+      const replacementOf = pairReindexedNodes(priorNodes, validNodes);
       const resurrected: UnresolvedReference[] = [];
       const incomingMoves = crossFileIncomingEdges.map((edge) => {
         const target = replacementOf.get(edge.target) ?? null;
@@ -3340,7 +3367,9 @@ export class ExtractionOrchestrator {
       });
       this.queries.runInTransaction(() => {
         this.queries.deleteFileRecord(filePath);
-        this.queries.reindexFileNodesInPlace(filePath, validNodes, incomingMoves, preservedEdgeIds, preservedUnresolvedRefIds);
+        this.queries.reindexFileNodesInPlace(
+          filePath, validNodes, incomingMoves, preservedEdgeIds, preservedUnresolvedRefIds, reindexedOutgoingEdges
+        );
         this.queries.storeFileBundle({
           nodes: [],
           edges: validEdges,

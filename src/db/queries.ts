@@ -801,7 +801,8 @@ export class QueryBuilder {
     nodes: Node[],
     incomingMoves: ReadonlyArray<{ edgeId: number; from: string; target: string | null }>,
     preservedEdgeIds: ReadonlySet<number> = new Set(),
-    preservedUnresolvedRefIds: ReadonlySet<number> = new Set()
+    preservedUnresolvedRefIds: ReadonlySet<number> = new Set(),
+    reindexedEdges: ReadonlyArray<{ edgeId: number; edge: Edge }> = []
   ): void {
     const fileNodes = `SELECT id FROM nodes WHERE file_path = ?`;
     const edgePreserve = preservedEdgeIds.size > 0
@@ -858,6 +859,21 @@ export class QueryBuilder {
       '(?,?)',
       segmentRows
     );
+
+    const updateEdge = this.db.prepare(`UPDATE OR IGNORE edges
+      SET source = ?, target = ?, kind = ?, metadata = ?, line = ?, col = ?, provenance = ?
+      WHERE id = ?`);
+    for (const { edgeId, edge } of reindexedEdges) {
+      const result = updateEdge.run(
+        edge.source, edge.target, edge.kind,
+        edge.metadata == null ? null : JSON.stringify(edge.metadata),
+        edge.line ?? null, edge.column ?? null, edge.provenance ?? null, edgeId
+      );
+      // Another stored row already carries this exact relationship. Keep one
+      // copy and drop the old identity rather than making the replacement
+      // visible twice.
+      if (Number(result.changes) === 0) this.db.prepare('DELETE FROM edges WHERE id = ?').run(edgeId);
+    }
 
     const retarget = this.db.prepare('UPDATE OR IGNORE edges SET target = ? WHERE id = ?');
     const drop = this.db.prepare('DELETE FROM edges WHERE id = ?');
@@ -2231,12 +2247,14 @@ export class QueryBuilder {
   getSynthesisAffectedFiles(filePaths: string[], names: string[]): string[] {
     const affected = new Set(filePaths);
     const synthOwned = "CASE WHEN json_valid(e.metadata) THEN json_extract(e.metadata, '$.synthesizedBy') END IS NOT NULL";
+    const registeredAt = "CASE WHEN json_valid(e.metadata) THEN json_extract(e.metadata, '$.registeredAt') END";
+    const registeredFile = `CASE WHEN instr(${registeredAt}, ':') > 0 THEN substr(${registeredAt}, 1, instr(${registeredAt}, ':') - 1) END`;
     const pathChunkSize = Math.min(SQLITE_PARAM_CHUNK_SIZE, 200);
     for (let i = 0; i < filePaths.length; i += pathChunkSize) {
       const chunk = filePaths.slice(i, i + pathChunkSize);
-      const registeredAt = "CASE WHEN json_valid(e.metadata) THEN json_extract(e.metadata, '$.registeredAt') END";
       const rows = this.db.prepare(`
-        SELECT DISTINCT src.file_path AS source_path, tgt.file_path AS target_path
+        SELECT DISTINCT src.file_path AS source_path, tgt.file_path AS target_path,
+               ${registeredFile} AS registration_path
           FROM edges e
           JOIN nodes src ON src.id = e.source
           JOIN nodes tgt ON tgt.id = e.target
@@ -2245,8 +2263,12 @@ export class QueryBuilder {
            tgt.file_path IN (${chunk.map(() => '?').join(',')}) OR
            (${chunk.map(() => `(${registeredAt} >= ? AND ${registeredAt} < ?)`).join(' OR ')})
          )
-      `).all(...chunk, ...chunk, ...chunk.flatMap((p) => [`${p}:`, `${p};`])) as Array<{ source_path: string; target_path: string }>;
-      for (const row of rows) { affected.add(row.source_path); affected.add(row.target_path); }
+      `).all(...chunk, ...chunk, ...chunk.flatMap((p) => [`${p}:`, `${p};`])) as Array<{ source_path: string; target_path: string; registration_path: string | null }>;
+      for (const row of rows) {
+        affected.add(row.source_path);
+        affected.add(row.target_path);
+        if (row.registration_path) affected.add(row.registration_path);
+      }
     }
     for (let i = 0; i < names.length; i += SQLITE_PARAM_CHUNK_SIZE) {
       const chunk = names.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
@@ -2254,17 +2276,51 @@ export class QueryBuilder {
       const nodes = this.db.prepare(`SELECT DISTINCT file_path FROM nodes WHERE name IN (${marks})`).all(...chunk) as Array<{ file_path: string }>;
       for (const row of nodes) affected.add(row.file_path);
       const edges = this.db.prepare(`
-        SELECT DISTINCT src.file_path
+        SELECT DISTINCT src.file_path AS file_path, ${registeredFile} AS registration_path
           FROM nodes tgt JOIN edges e ON e.target = tgt.id JOIN nodes src ON src.id = e.source
          WHERE tgt.name IN (${marks})
         UNION
-        SELECT DISTINCT src.file_path
+        SELECT DISTINCT src.file_path AS file_path, ${registeredFile} AS registration_path
           FROM nodes src JOIN edges e ON e.source = src.id
          WHERE src.name IN (${marks})
-      `).all(...chunk, ...chunk) as Array<{ file_path: string }>;
-      for (const row of edges) affected.add(row.file_path);
+      `).all(...chunk, ...chunk) as Array<{ file_path: string; registration_path: string | null }>;
+      for (const row of edges) {
+        affected.add(row.file_path);
+        if (row.registration_path) affected.add(row.registration_path);
+      }
       const refs = this.db.prepare(`SELECT DISTINCT file_path FROM unresolved_refs WHERE name_tail IN (${marks})`).all(...chunk) as Array<{ file_path: string }>;
       for (const row of refs) affected.add(row.file_path);
+    }
+
+    // A synthesized relationship can connect nodes in one file while its
+    // registration lives in another (for example, an event listener in
+    // wiring.ts links functions in bus.ts). Include the whole local synthesis
+    // neighborhood so a scoped rebuild can both see the registration and
+    // preserve every other synthesized row it touches.
+    const expanded = new Set<string>();
+    while (true) {
+      const pending = [...affected].filter((filePath) => !expanded.has(filePath));
+      if (pending.length === 0) break;
+      for (const filePath of pending) expanded.add(filePath);
+      for (let i = 0; i < pending.length; i += pathChunkSize) {
+        const chunk = pending.slice(i, i + pathChunkSize);
+        const rows = this.db.prepare(`
+          SELECT DISTINCT src.file_path AS source_path, tgt.file_path AS target_path,
+                 ${registeredFile} AS registration_path
+            FROM edges e
+            JOIN nodes src ON src.id = e.source
+            JOIN nodes tgt ON tgt.id = e.target
+           WHERE ${synthOwned}
+             AND (src.file_path IN (${chunk.map(() => '?').join(',')})
+               OR tgt.file_path IN (${chunk.map(() => '?').join(',')})
+               OR (${chunk.map(() => `(${registeredAt} >= ? AND ${registeredAt} < ?)`).join(' OR ')}))
+        `).all(...chunk, ...chunk, ...chunk.flatMap((p) => [`${p}:`, `${p};`])) as Array<{ source_path: string; target_path: string; registration_path: string | null }>;
+        for (const row of rows) {
+          affected.add(row.source_path);
+          affected.add(row.target_path);
+          if (row.registration_path) affected.add(row.registration_path);
+        }
+      }
     }
     return [...affected];
   }

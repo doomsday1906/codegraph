@@ -808,11 +808,16 @@ export class QueryBuilder {
     const latest = new Map<string, Node>();
     for (const node of nodes) latest.set(node.id, node); // INSERT OR REPLACE semantics: last one wins
     const inserted: Node[] = [];
+    const segmentRows: unknown[][] = [];
     const now = Date.now();
     for (const node of latest.values()) {
       const old = existing.get(node.id);
       if (!old) { inserted.push(node); continue; }
       this.nodeCache.delete(node.id);
+      // A kept node still feeds the name vocabulary, as its re-insert did: an
+      // index missing those rows heals on the next sync (INSERT OR IGNORE, so a
+      // row already present costs no write).
+      if (this.isSegmentableKind(node.kind)) this.collectNameSegmentRows(node.name, segmentRows);
       const values = nodeRowValues(node);
       const changed: string[] = [];
       const params: unknown[] = [];
@@ -828,6 +833,12 @@ export class QueryBuilder {
         .run(...params, node.updatedAt ?? now, node.id);
     }
     if (inserted.length > 0) this.insertNodes(inserted);
+    this.runBatched(
+      'insertNameSegments',
+      'INSERT OR IGNORE INTO name_segment_vocab (segment, name) VALUES ',
+      '(?,?)',
+      segmentRows
+    );
 
     const retarget = this.db.prepare('UPDATE OR IGNORE edges SET target = ? WHERE id = ?');
     const drop = this.db.prepare('DELETE FROM edges WHERE id = ?');

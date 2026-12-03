@@ -67,6 +67,7 @@ export class SynthesisStage {
   async publish(backpressure?: () => Promise<void> | null): Promise<void> {
     await backpressure?.();
     const yieldToLoop = createYielder();
+    const beforeRows = Number(this.db.prepare('SELECT total_changes() AS value').get()?.value ?? 0);
     // Keep the replacement atomic for other connections. Yield between bounded
     // writes, but checkpoint only OUTSIDE this transaction (uncommitted frames
     // cannot be folded). Pass execution/staging above never writes the main WAL.
@@ -139,6 +140,10 @@ export class SynthesisStage {
       throw error;
     }
     await backpressure?.();
+    if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
+      const afterRows = Number(this.db.prepare('SELECT total_changes() AS value').get()?.value ?? beforeRows);
+      console.error(`[phase-rows] sync-synthesis-publish: total_changes=+${afterRows - beforeRows}`);
+    }
   }
 
   close(): void {

@@ -937,6 +937,39 @@ export class CodeGraph {
           }
         }
         let writeBytesCheckpoint = process.env.CODEGRAPH_SYNTH_TIMINGS ? this.readProcessWriteBytes() : null;
+        const diagnosticDb = process.env.CODEGRAPH_SYNTH_TIMINGS ? this.db.getDb() : null;
+        type StorageSnapshot = {
+          objects: Map<string, { pages: number; bytes: number; cells: number }>;
+          pageCount: number; freePages: number; dbBytes: number; walBytes: number; totalChanges: number;
+        };
+        const captureStorageSnapshot = (): StorageSnapshot | null => {
+          if (!diagnosticDb) return null;
+          const objects = new Map<string, { pages: number; bytes: number; cells: number }>();
+          try {
+            for (const row of diagnosticDb.prepare(
+              'SELECT name, COUNT(*) AS pages, SUM(pgsize) AS bytes, SUM(ncell) AS cells FROM dbstat GROUP BY name'
+            ).all() as Array<{ name: string; pages: number; bytes: number; cells: number }>) {
+              objects.set(row.name, { pages: Number(row.pages), bytes: Number(row.bytes), cells: Number(row.cells) });
+            }
+          } catch { /* dbstat is an optional SQLite diagnostic module */ }
+          let dbBytes = 0;
+          let walBytes = 0;
+          try { dbBytes = fs.statSync(this.db.getPath()).size; } catch { /* index removed during shutdown */ }
+          try { walBytes = fs.statSync(`${this.db.getPath()}-wal`).size; } catch { /* WAL absent */ }
+          return {
+            objects,
+            pageCount: Number(diagnosticDb.pragma('page_count', { simple: true }) ?? 0),
+            freePages: Number(diagnosticDb.pragma('freelist_count', { simple: true }) ?? 0),
+            dbBytes, walBytes,
+            totalChanges: Number(diagnosticDb.prepare('SELECT total_changes() AS value').get()?.value ?? 0),
+          };
+        };
+        let storageSnapshot: StorageSnapshot | null = null;
+        if (diagnosticDb) {
+          // dbstat snapshots map page growth to tables and indexes, including
+          // FTS pages. total_changes() counts row operations on the writer.
+          storageSnapshot = captureStorageSnapshot();
+        }
         if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
           console.error(`[phase-write] sync-start: pid=${process.pid} bytes=${writeBytesCheckpoint ?? 'unavailable'}`);
         }
@@ -947,6 +980,31 @@ export class CodeGraph {
             console.error(`[phase-write] ${phase}: ${Math.max(0, next - writeBytesCheckpoint)} bytes`);
           }
           writeBytesCheckpoint = next;
+          if (diagnosticDb) {
+            const current = captureStorageSnapshot();
+            const changedObjects: string[] = [];
+            if (current && storageSnapshot) {
+              for (const name of new Set([...storageSnapshot.objects.keys(), ...current.objects.keys()])) {
+                const before = storageSnapshot.objects.get(name) ?? { pages: 0, bytes: 0, cells: 0 };
+                const after = current.objects.get(name) ?? { pages: 0, bytes: 0, cells: 0 };
+                const pages = after.pages - before.pages;
+                const bytes = after.bytes - before.bytes;
+                const cells = after.cells - before.cells;
+                if (pages || bytes || cells) changedObjects.push(`${name}(pages:${pages >= 0 ? '+' : ''}${pages},bytes:${bytes >= 0 ? '+' : ''}${bytes},cells:${cells >= 0 ? '+' : ''}${cells})`);
+              }
+              const pageDelta = current.pageCount - storageSnapshot.pageCount;
+              const freeDelta = current.freePages - storageSnapshot.freePages;
+              const dbDelta = current.dbBytes - storageSnapshot.dbBytes;
+              const walDelta = current.walBytes - storageSnapshot.walBytes;
+              const rowsDelta = current.totalChanges - storageSnapshot.totalChanges;
+              const signed = (value: number) => `${value >= 0 ? '+' : ''}${value}`;
+              console.error(`[phase-pages] ${phase}: page_count=${signed(pageDelta)} free_pages=${signed(freeDelta)} db_bytes=${signed(dbDelta)} wal_bytes=${signed(walDelta)} objects=${changedObjects.join(', ') || 'none'}`);
+              console.error(`[phase-rows] ${phase}: total_changes=${signed(rowsDelta)}`);
+            } else {
+              console.error(`[phase-rows] ${phase}: total_changes=unavailable`);
+            }
+            storageSnapshot = current;
+          }
         };
         // An interrupted index may have absorbed its changed files before
         // resolution/synthesis. Detect those orphans BEFORE this sync adds refs.

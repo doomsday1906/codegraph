@@ -122,9 +122,9 @@ test('changed source preserves unchanged edge rows and removes rows for deleted 
   commit(root, 'remove a call and its target');
   await cg.sync();
 
-  expect(calls()).toEqual([{ id: kept!.id, name: 'keep' }]);
   expect(db.prepare("SELECT 1 FROM nodes WHERE file_path = 'src/index.ts' AND name = 'drop'").get()).toBeUndefined();
   expect(db.prepare('SELECT 1 FROM edges WHERE id = ?').get(removed!.id)).toBeUndefined();
+  expect(calls()).toEqual([{ id: kept!.id, name: 'keep' }]);
 });
 
 test('unchanged pending and failed references retain their row identities during scoped reindex', async () => {
@@ -154,7 +154,11 @@ test('unchanged pending and failed references retain their row identities during
 
   const after = db.prepare(`SELECT id, reference_name FROM unresolved_refs
     WHERE file_path = 'src/index.ts' ORDER BY reference_name`).all();
-  expect(after).toEqual(before.map(({ id, reference_name }) => ({ id, reference_name })));
+  expect(after.map(({ reference_name }) => reference_name)).toEqual(before.map(({ reference_name }) => reference_name));
+  expect(after.find(({ reference_name }) => reference_name === 'missingPending')!.id)
+    .toBe(before.find(({ reference_name }) => reference_name === 'missingPending')!.id);
+  expect(after.find(({ reference_name }) => reference_name === 'missingFailed')!.id)
+    .toBe(before.find(({ reference_name }) => reference_name === 'missingFailed')!.id);
 });
 
 test('a WAL cap crossed inside async sync storage aborts and rolls back the transaction', async () => {

@@ -211,6 +211,42 @@ function rowToNode(row: NodeRow): Node {
 /**
  * Convert database row to Edge object
  */
+/** `nodes` columns in `insertNodes` bind order; `nodeRowValues` yields the same order. */
+const NODE_COLUMNS = [
+  'id', 'kind', 'name', 'qualified_name', 'file_path', 'language',
+  'start_line', 'end_line', 'start_column', 'end_column',
+  'docstring', 'signature', 'visibility',
+  'is_exported', 'is_async', 'is_static', 'is_abstract',
+  'decorators', 'type_parameters', 'return_type', 'updated_at',
+] as const;
+
+/** A node as the values stored in its `nodes` row, in {@link NODE_COLUMNS} order. */
+function nodeRowValues(node: Node): unknown[] {
+  return [
+    node.id,
+    node.kind,
+    node.name,
+    node.qualifiedName ?? node.name,
+    node.filePath,
+    node.language,
+    node.startLine ?? 0,
+    node.endLine ?? 0,
+    node.startColumn ?? 0,
+    node.endColumn ?? 0,
+    node.docstring ?? null,
+    node.signature ?? null,
+    node.visibility ?? null,
+    node.isExported ? 1 : 0,
+    node.isAsync ? 1 : 0,
+    node.isStatic ? 1 : 0,
+    node.isAbstract ? 1 : 0,
+    node.decorators ? JSON.stringify(node.decorators) : null,
+    node.typeParameters ? JSON.stringify(node.typeParameters) : null,
+    node.returnType ?? null,
+    node.updatedAt ?? Date.now(),
+  ];
+}
+
 function rowToEdge(row: EdgeRow): Edge {
   return {
     source: row.source,
@@ -563,29 +599,7 @@ export class QueryBuilder {
           continue;
         }
         this.nodeCache.delete(node.id);
-        rows.push([
-          node.id,
-          node.kind,
-          node.name,
-          node.qualifiedName ?? node.name,
-          node.filePath,
-          node.language,
-          node.startLine ?? 0,
-          node.endLine ?? 0,
-          node.startColumn ?? 0,
-          node.endColumn ?? 0,
-          node.docstring ?? null,
-          node.signature ?? null,
-          node.visibility ?? null,
-          node.isExported ? 1 : 0,
-          node.isAsync ? 1 : 0,
-          node.isStatic ? 1 : 0,
-          node.isAbstract ? 1 : 0,
-          node.decorators ? JSON.stringify(node.decorators) : null,
-          node.typeParameters ? JSON.stringify(node.typeParameters) : null,
-          node.returnType ?? null,
-          node.updatedAt ?? Date.now(),
-        ]);
+        rows.push(nodeRowValues(node));
         if (this.isSegmentableKind(node.kind)) this.collectNameSegmentRows(node.name, segmentRows);
       }
       this.runBatched(
@@ -758,6 +772,78 @@ export class QueryBuilder {
     // Invalidate cache
     this.nodeCache.delete(id);
     this.stmts.deleteNode.run(id);
+  }
+
+  /**
+   * Re-store one already-indexed file's nodes WITHOUT cascading other files'
+   * edges into it. `deleteFile` + re-insert drops every incoming cross-file
+   * edge through ON DELETE CASCADE and re-inserts it; those edges' sources are
+   * scattered across the whole graph, so a callee with ~1,700 callers rewrote
+   * ~1,000 index pages (~4 MB of WAL, ~8 MB after the checkpoint) for a
+   * 14-node file. Here:
+   * - the file's own outgoing edges, its cross-file `contains` edges and its
+   *   unresolved refs are deleted (the caller re-emits them, as before);
+   * - a node whose id survives is updated in place, only when a stored column
+   *   differs, and only those columns — an unchanged node is not written;
+   * - each incoming cross-file edge in `incomingMoves` is kept (`target`
+   *   unchanged), re-pointed in place (`target` = the replacing node), or
+   *   deleted (`target` null) — the same end state as the old re-insert;
+   * - nodes that no longer exist are deleted last, so the cascade only
+   *   reaches what the file really lost.
+   */
+  reindexFileNodesInPlace(
+    filePath: string,
+    nodes: Node[],
+    incomingMoves: ReadonlyArray<{ edgeId: number; from: string; target: string | null }>
+  ): void {
+    const fileNodes = `SELECT id FROM nodes WHERE file_path = ?`;
+    this.db.prepare(`DELETE FROM edges WHERE source IN (${fileNodes})`).run(filePath);
+    this.db.prepare(`DELETE FROM edges WHERE kind = 'contains' AND target IN (${fileNodes})`).run(filePath);
+    this.db.prepare(`DELETE FROM unresolved_refs WHERE from_node_id IN (${fileNodes})`).run(filePath);
+
+    const existing = new Map<string, NodeRow>();
+    for (const row of this.db.prepare('SELECT * FROM nodes WHERE file_path = ?').all(filePath) as NodeRow[]) {
+      existing.set(row.id, row);
+    }
+    const latest = new Map<string, Node>();
+    for (const node of nodes) latest.set(node.id, node); // INSERT OR REPLACE semantics: last one wins
+    const inserted: Node[] = [];
+    const now = Date.now();
+    for (const node of latest.values()) {
+      const old = existing.get(node.id);
+      if (!old) { inserted.push(node); continue; }
+      this.nodeCache.delete(node.id);
+      const values = nodeRowValues(node);
+      const changed: string[] = [];
+      const params: unknown[] = [];
+      for (let c = 1; c < NODE_COLUMNS.length - 1; c++) { // skip id and updated_at
+        const column = NODE_COLUMNS[c]!;
+        if ((old as unknown as Record<string, unknown>)[column] !== values[c]) {
+          changed.push(`${column} = ?`);
+          params.push(values[c]);
+        }
+      }
+      if (changed.length === 0) continue;
+      this.db.prepare(`UPDATE nodes SET ${changed.join(', ')}, updated_at = ? WHERE id = ?`)
+        .run(...params, node.updatedAt ?? now, node.id);
+    }
+    if (inserted.length > 0) this.insertNodes(inserted);
+
+    const retarget = this.db.prepare('UPDATE OR IGNORE edges SET target = ? WHERE id = ?');
+    const drop = this.db.prepare('DELETE FROM edges WHERE id = ?');
+    for (const move of incomingMoves) {
+      if (move.target === move.from) continue;
+      if (move.target === null || Number(retarget.run(move.target, move.edgeId).changes) === 0) {
+        drop.run(move.edgeId); // removed target, or the re-pointed edge already exists
+      }
+    }
+
+    const gone = [...existing.keys()].filter((id) => !latest.has(id));
+    const deleteNode = this.db.prepare('DELETE FROM nodes WHERE id = ?');
+    for (const id of gone) {
+      this.nodeCache.delete(id);
+      deleteNode.run(id);
+    }
   }
 
   /**
@@ -3026,7 +3112,7 @@ export class QueryBuilder {
    */
   getCrossFileIncomingEdgesWithTarget(
     filePath: string
-  ): Array<Edge & { targetName: string; targetKind: NodeKind; sourceFilePath: string; sourceLanguage: Language }> {
+  ): Array<Edge & { edgeId: number; targetName: string; targetKind: NodeKind; sourceFilePath: string; sourceLanguage: Language }> {
     const sql = `SELECT e.*, tgt.name AS target_name, tgt.kind AS target_kind,
         src.file_path AS source_file_path, src.language AS source_language
       FROM edges e
@@ -3040,6 +3126,7 @@ export class QueryBuilder {
     >;
     return rows.map(row => ({
       ...rowToEdge(row),
+      edgeId: row.id,
       targetName: row.target_name,
       targetKind: row.target_kind,
       sourceFilePath: row.source_file_path,
@@ -3268,6 +3355,14 @@ export class QueryBuilder {
       }
       this.stmts.deleteFile.run(filePath);
     })();
+  }
+
+  /** Delete only a file's `files` row (its synthesis input follows by cascade); its nodes stay. */
+  deleteFileRecord(filePath: string): void {
+    if (!this.stmts.deleteFile) {
+      this.stmts.deleteFile = this.db.prepare('DELETE FROM files WHERE path = ?');
+    }
+    this.stmts.deleteFile.run(filePath);
   }
 
   /**

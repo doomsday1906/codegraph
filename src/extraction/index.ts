@@ -3150,11 +3150,49 @@ export class ExtractionOrchestrator {
       validNodes.length <= STORE_CHUNK &&
       validEdges.length <= STORE_CHUNK &&
       validRefs.length <= STORE_CHUNK;
+    if (fitsOneChunk && existingFile) {
+      // Re-index in place: other files' edges into this one stay where they
+      // are, or are re-pointed, instead of being cascade-deleted and
+      // re-inserted — the same end state as deleteFile + reattach, without
+      // rewriting index pages all over the graph (see reindexFileNodesInPlace).
+      const replacementOf = crossFileIncomingEdges.length > 0
+        ? pairReindexedNodes(priorNodes, validNodes)
+        : new Map<string, string>();
+      const resurrected: UnresolvedReference[] = [];
+      const incomingMoves = crossFileIncomingEdges.map((edge) => {
+        const target = replacementOf.get(edge.target) ?? null;
+        if (target === null) {
+          const ref = resurrectRefFromDroppedEdge(edge);
+          if (ref) resurrected.push(ref);
+        }
+        return { edgeId: edge.edgeId, from: edge.target, target };
+      });
+      this.queries.runInTransaction(() => {
+        this.queries.deleteFileRecord(filePath);
+        this.queries.reindexFileNodesInPlace(filePath, validNodes, incomingMoves);
+        this.queries.storeFileBundle({
+          nodes: [],
+          edges: validEdges,
+          refs: refsToStore,
+          file: {
+            path: filePath,
+            contentHash,
+            language,
+            size: stats.size,
+            modifiedAt: stats.mtimeMs,
+            indexedAt: Date.now(),
+            nodeCount: result.nodes.length,
+            errors: result.errors.length > 0 ? result.errors : undefined,
+            generated,
+          },
+        });
+        if (resurrected.length > 0) this.queries.insertUnresolvedRefsBatch(resurrected);
+        publishReferenceReuse();
+      });
+      return;
+    }
     if (fitsOneChunk) {
       this.queries.runInTransaction(() => {
-        if (existingFile) {
-          this.queries.deleteFile(filePath);
-        }
         this.queries.storeFileBundle({
           nodes: validNodes,
           edges: validEdges,
@@ -3171,10 +3209,6 @@ export class ExtractionOrchestrator {
             generated,
           },
         });
-        // On a fresh bulk index crossFileIncomingEdges is [].
-        if (crossFileIncomingEdges.length > 0) {
-          this.reattachCrossFileEdges(crossFileIncomingEdges, priorNodes, validNodes);
-        }
         publishReferenceReuse();
       });
       return;

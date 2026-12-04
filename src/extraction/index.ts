@@ -69,7 +69,7 @@ interface ChangedLineRange extends LineSpan {
   oldLines: string[];
 }
 
-const RESOLUTION_SCOPE_KINDS = new Set(['function', 'method', 'class', 'struct', 'interface', 'trait', 'protocol', 'namespace', 'module', 'component']);
+const RESOLUTION_SCOPE_KINDS = new Set(['function', 'method', 'class', 'struct', 'interface', 'trait', 'protocol', 'namespace', 'module', 'component', 'constant', 'variable']);
 
 /** Changed working-tree line ranges, or null when Git cannot prove them. */
 function gitChangedLineRanges(rootDir: string, baseCommit: string, filePath: string): ChangedLineRange[] | null {
@@ -4123,6 +4123,15 @@ export class ExtractionOrchestrator {
         !path.isAbsolute(p) && !p.split('/').includes('..'))) return null;
       return state.paths;
     } catch { return null; }
+  }
+
+  /** Use Git line ranges only for scoped files whose indexed state matches the baseline. */
+  scopedGitDiffBase(filePaths: readonly string[]): string | undefined {
+    const stamp = this.queries.getMetadata(INDEXED_AT_COMMIT_KEY) ?? null;
+    const dirty = this.indexedDirtyPaths(stamp);
+    if (!stamp || dirty === null || filePaths.some((filePath) => dirty.includes(filePath)) ||
+        !canTrustGitFastPath(this.rootDir, stamp)) return undefined;
+    return stamp;
   }
 
   /** Capture before file reads. In-flight/failed full writes must not claim freshness. */

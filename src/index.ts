@@ -936,6 +936,17 @@ export class CodeGraph {
             syncPaths = candidates;
           }
         }
+        // Explicit watcher/API path scopes normally skip Git candidate
+        // discovery. When the indexed commit is still trustworthy and none of
+        // the requested paths already contains an indexed dirty edit, Git can
+        // still identify the changed lines in each selected file. Passing that
+        // baseline lets extraction preserve unchanged references and edges in
+        // the file instead of conservatively retrying all of them. Dirty paths
+        // remain on the conservative path because their indexed contents may
+        // already differ from the commit.
+        const scopedGitDiffBase = !completeGitSync && options.paths && options.paths.length > 0
+          ? this.orchestrator.scopedGitDiffBase(options.paths)
+          : undefined;
         let writeBytesCheckpoint = process.env.CODEGRAPH_SYNTH_TIMINGS ? this.readProcessWriteBytes() : null;
         const diagnosticDb = process.env.CODEGRAPH_SYNTH_TIMINGS ? this.db.getDb() : null;
         type StorageSnapshot = {
@@ -1035,7 +1046,7 @@ export class CodeGraph {
                 refreshSynthesis = true;
                 this.queries.setMetadata('synthesis_pending', '1');
               }
-            }, completeGitSync, completeGitSync && gitState.stamp ? gitState.stamp : undefined,
+            }, completeGitSync, completeGitSync && gitState.stamp ? gitState.stamp : scopedGitDiffBase,
             (filePath) => resolutionReusedFiles.add(filePath),
             (filePath) => semanticNoopFiles.add(filePath),
             (filePath) => lineScopedSynthesisFiles.add(filePath));

@@ -2020,6 +2020,21 @@ function pairReindexedNodes(
   next: readonly NodeIdentity[]
 ): Map<string, string> {
   const pairs = new Map<string, string>();
+  // Preserve exact IDs before matching changed IDs by semantic identity. A
+  // duplicate kind/name group can otherwise pair an old node to a different
+  // new ID even when that exact old ID is still present in `next`. The in-place
+  // store then treats the same old row as both that rename and the unchanged
+  // node, moving it away and leaving edges for the unchanged ID dangling.
+  const nextIds = new Set(next.map((node) => node.id));
+  const matchedIds = new Set<string>();
+  for (const node of prior) {
+    if (nextIds.has(node.id)) {
+      pairs.set(node.id, node.id);
+      matchedIds.add(node.id);
+    }
+  }
+  const unmatchedPrior = prior.filter((node) => !matchedIds.has(node.id));
+  const unmatchedNext = next.filter((node) => !matchedIds.has(node.id));
   const byPosition = (a: NodeIdentity, b: NodeIdentity) =>
     a.startLine - b.startLine || a.startColumn - b.startColumn;
   const pairGroups = (before: readonly NodeIdentity[], after: readonly NodeIdentity[], tier: number): void => {
@@ -2039,7 +2054,7 @@ function pairReindexedNodes(
       }
     }
   };
-  pairGroups(prior, next, 0);
+  pairGroups(unmatchedPrior, unmatchedNext, 0);
   return pairs;
 }
 

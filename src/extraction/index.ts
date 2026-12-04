@@ -2044,6 +2044,47 @@ function pairReindexedNodes(
 }
 
 /**
+ * Keep a matched node's persisted id across a file re-index. Generated IDs
+ * include the start line, so a line shift otherwise changes every incoming
+ * edge and unresolved-reference key even when the declaration is the same.
+ * Unmatched declarations keep their freshly generated ID. If one of those
+ * would collide with a retained ID, fall back to the generated ID for that
+ * matched node and propagate that choice until all IDs are unique.
+ */
+function stableReindexedNodeIds(
+  prior: readonly NodeIdentity[],
+  next: readonly Node[]
+): Map<string, string> {
+  const pairs = pairReindexedNodes(prior, next);
+  if (pairs.size === 0) return new Map();
+
+  const matchedNewIds = new Set(pairs.values());
+  const fallbackNewIds = new Set<string>();
+  for (const node of next) {
+    if (!matchedNewIds.has(node.id)) fallbackNewIds.add(node.id);
+  }
+
+  const fallbackOldIds = new Set<string>();
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const [oldId, newId] of pairs) {
+      if (oldId !== newId && !fallbackOldIds.has(oldId) && fallbackNewIds.has(oldId)) {
+        fallbackOldIds.add(oldId);
+        fallbackNewIds.add(newId);
+        changed = true;
+      }
+    }
+  }
+
+  const generatedToStable = new Map<string, string>();
+  for (const [oldId, newId] of pairs) {
+    if (oldId !== newId && !fallbackOldIds.has(oldId)) generatedToStable.set(newId, oldId);
+  }
+  return generatedToStable;
+}
+
+/**
  * Extraction orchestrator
  */
 export class ExtractionOrchestrator {
@@ -3191,12 +3232,19 @@ export class ExtractionOrchestrator {
     // Filter out nodes with missing required fields before insertion.
     // This prevents FK violations when edges reference nodes that would
     // be silently skipped by insertNode() (see issue #42).
-    const validNodes = result.nodes.filter((n) => n.id && n.kind && n.name && n.filePath && n.language);
+    const extractedNodes = result.nodes.filter((n) => n.id && n.kind && n.name && n.filePath && n.language);
+    const stableNodeIds = existingFile ? stableReindexedNodeIds(priorNodes, extractedNodes) : new Map<string, string>();
+    const stableId = (id: string): string => stableNodeIds.get(id) ?? id;
+    const validNodes = extractedNodes.map((node) => {
+      const id = stableId(node.id);
+      return id === node.id ? node : { ...node, id };
+    });
     const insertedIds = new Set(validNodes.map((n) => n.id));
-    const validEdges = result.edges.filter(
-      (e) => insertedIds.has(e.source) && insertedIds.has(e.target)
-    );
+    const validEdges = result.edges
+      .map((edge) => ({ ...edge, source: stableId(edge.source), target: stableId(edge.target) }))
+      .filter((edge) => insertedIds.has(edge.source) && insertedIds.has(edge.target));
     const validRefs = result.unresolvedReferences
+      .map((ref) => ({ ...ref, fromNodeId: stableId(ref.fromNodeId) }))
       .filter((ref) => insertedIds.has(ref.fromNodeId))
       .map((ref) => ({
         ...ref,

@@ -86,11 +86,10 @@ commit that adds `collect` to a new file while an unrelated changed file already
 defines `collect` cancels out of a batch-wide name set, and that miss was the
 largest residual class in the first measurement of this fix.
 
-Conservative by construction, because a wrong deletion is a permanent edge loss
-while a missed rebind is only residual drift: an edge with no `refName` stamp
-(synthesized, or built by an older engine) is never touched, edges whose source
-file the sync already re-extracted are skipped, and a per-name ceiling of 500
-edges declines the generic names.
+The current sync rebinds all rows for each changed name; the query's default
+500-row ceiling remains for ad hoc callers but is overridden here. It still
+leaves unstamped edges alone because they cannot be safely reconstructed from a
+target's plain name, and it skips source files the sync already re-extracted.
 
 ### Result
 
@@ -113,17 +112,20 @@ composite `(name, file_path, start_line)` index would make the sort free, but it
 would widen every node index entry with a full path string on the write-heavy
 indexing path — not worth 43ms.
 
-### The residual, and why it is not chased
+### Historical residual under the previous 500-row policy
 
-At 80 commits, 357 of the 361 remaining edges are a single pre-existing class:
+At the time of this 2026-08-06 measurement, 357 of the 361 remaining edges were
+a single pre-existing class:
 references to very generic names (`push` 260, `join` 97) that failed at index
 time and stay parked because `getRetryableFailedReferences` declines any name
 with more than 500 failed refs (1,412 for `push`, 2,346 for `join`). That
-ceiling is #1240/#999 policy, it is present on `main`, and what it declines to
-create is cross-language garbage: a TypeScript test file "calling" an R method
-named `push`, or a Rust method named `join`. **The full rebuild is the wrong one
-here** — converging would mean teaching sync to manufacture thousands of wrong
-edges. Left as is, deliberately.
+ceiling was #1240/#999 policy, present on `main`, and what it declined to create
+could be cross-language matches such as a TypeScript test file "calling" an R
+method named `push`, or a Rust method named `join`. A later CGW1 task superseded
+that policy for changed names: incremental sync must preserve the graph produced
+by a fresh index, including names with more than 500 rows. The table above is
+historical evidence for the old behavior, not a measurement of the current
+implementation.
 
 ### `codegraph status` — decided: no drift metric
 

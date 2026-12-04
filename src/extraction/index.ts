@@ -3754,15 +3754,15 @@ export class ExtractionOrchestrator {
    * whether their binding changed. Structural type edges are removed and
    * queued durably because later resolver batches read them as prerequisites.
    *
-   * Deliberately conservative in three ways, because a wrong deletion is a
-   * permanent edge loss while a missed rebind is only residual drift:
+   * Deliberately conservative in two ways, because a wrong deletion is a
+   * permanent edge loss:
    * - an edge with no refName stamp (synthesized, or built by an engine older
    *   than the stamp) is left ALONE rather than reconstructed from the target's
    *   plain name, same rule as `resurrectRefFromDroppedEdge`;
    * - edges whose source is in a file this sync already re-extracted are
    *   skipped — their references were re-resolved from scratch moments ago;
-   * - very common names are skipped by the per-name ceiling in
-   *   `getResolutionEdgesByTargetName`.
+   * Every changed name is queried without the ad hoc per-name ceiling so the
+   * sync result can converge to a full index.
    *
    * Returns ordinary refs for direct in-memory resolution and counts all
    * candidates, including structural refs queued for the orphan sweep.

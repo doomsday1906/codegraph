@@ -1564,31 +1564,41 @@ export class ReferenceResolver {
         language: ref.language,
         candidates: ref.candidates,
       }));
-    if (failedWithoutRows.length > 0) this.queries.insertUnresolvedRefsBatch(failedWithoutRows, 'failed');
-    this.queries.reconcileResolutionEdges(edges, attempted);
-    for (let i = 0; i < edges.length; i += PERSIST_CHUNK) await maybeYield();
+    // A caller-supplied sync list can contain tens of thousands of refs. The
+    // old persistence sequence committed the edge reconciliation and then
+    // each 1,000-row cleanup chunk independently. Those commits repeatedly
+    // dirtied the same unresolved_refs and edge index pages; the resulting
+    // WAL writes scaled with batches × touched pages instead of changed rows.
+    // Keep yielding for the daemon heartbeat, but hold the writer transaction
+    // through the complete result so each touched page is written once and an
+    // interrupted pass cannot expose half of its edge/ref reconciliation.
+    return this.queries.runInTransactionAsync(async () => {
+      if (failedWithoutRows.length > 0) this.queries.insertUnresolvedRefsBatch(failedWithoutRows, 'failed');
+      this.queries.reconcileResolutionEdges(edges, attempted);
+      for (let i = 0; i < edges.length; i += PERSIST_CHUNK) await maybeYield();
 
-    const resolvedCleanup = ReferenceResolver.partitionResolvedCleanup(result.resolved);
-    for (let i = 0; i < resolvedCleanup.rowIds.length; i += PERSIST_CHUNK) {
-      this.queries.deleteReferencesByRowIds(resolvedCleanup.rowIds.slice(i, i + PERSIST_CHUNK));
-      await maybeYield();
-    }
-    for (let i = 0; i < resolvedCleanup.legacyKeys.length; i += PERSIST_CHUNK) {
-      this.queries.deleteSpecificResolvedReferences(resolvedCleanup.legacyKeys.slice(i, i + PERSIST_CHUNK));
-      await maybeYield();
-    }
+      const resolvedCleanup = ReferenceResolver.partitionResolvedCleanup(result.resolved);
+      for (let i = 0; i < resolvedCleanup.rowIds.length; i += PERSIST_CHUNK) {
+        this.queries.deleteReferencesByRowIds(resolvedCleanup.rowIds.slice(i, i + PERSIST_CHUNK));
+        await maybeYield();
+      }
+      for (let i = 0; i < resolvedCleanup.legacyKeys.length; i += PERSIST_CHUNK) {
+        this.queries.deleteSpecificResolvedReferences(resolvedCleanup.legacyKeys.slice(i, i + PERSIST_CHUNK));
+        await maybeYield();
+      }
 
-    const failedCleanup = ReferenceResolver.partitionFailedCleanup(this.nonDeferredFailures(result.unresolved));
-    for (let i = 0; i < failedCleanup.byRowId.length; i += PERSIST_CHUNK) {
-      this.queries.markReferencesFailedByRowIds(failedCleanup.byRowId.slice(i, i + PERSIST_CHUNK));
-      await maybeYield();
-    }
-    for (let i = 0; i < failedCleanup.legacyKeys.length; i += PERSIST_CHUNK) {
-      this.queries.markReferencesFailed(failedCleanup.legacyKeys.slice(i, i + PERSIST_CHUNK));
-      await maybeYield();
-    }
+      const failedCleanup = ReferenceResolver.partitionFailedCleanup(this.nonDeferredFailures(result.unresolved));
+      for (let i = 0; i < failedCleanup.byRowId.length; i += PERSIST_CHUNK) {
+        this.queries.markReferencesFailedByRowIds(failedCleanup.byRowId.slice(i, i + PERSIST_CHUNK));
+        await maybeYield();
+      }
+      for (let i = 0; i < failedCleanup.legacyKeys.length; i += PERSIST_CHUNK) {
+        this.queries.markReferencesFailed(failedCleanup.legacyKeys.slice(i, i + PERSIST_CHUNK));
+        await maybeYield();
+      }
 
-    return edges.length;
+      return edges.length;
+    });
   }
 
   /** Finalize the durable queue only AFTER its edges have been inserted. */

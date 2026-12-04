@@ -9,7 +9,7 @@ import { SqliteDatabase } from './sqlite-adapter';
 /**
  * Current schema version
  */
-export const CURRENT_SCHEMA_VERSION = 13;
+export const CURRENT_SCHEMA_VERSION = 14;
 
 /**
  * Migration definition
@@ -241,6 +241,32 @@ const migrations: Migration[] = [
       // source or target edge indexes. The standalone index has no query path
       // that reads it and adds another B-tree write to every edge mutation.
       db.exec('DROP INDEX IF EXISTS idx_edges_provenance');
+    },
+  },
+  {
+    version: 14,
+    description: 'Avoid rebuilding FTS rows for node metadata-only updates',
+    up: (db) => {
+      // Line shifts and other graph-only metadata edits update nodes without
+      // changing their indexed text. Recreate the trigger with the same
+      // text-column predicate as schema.sql so those changes do not tokenize,
+      // delete, and reinsert unchanged full-text rows on every incremental sync.
+      db.exec(`
+        DROP TRIGGER IF EXISTS nodes_au;
+        CREATE TRIGGER nodes_au
+        AFTER UPDATE OF id, name, qualified_name, docstring, signature ON nodes
+        WHEN OLD.id IS NOT NEW.id
+          OR OLD.name IS NOT NEW.name
+          OR OLD.qualified_name IS NOT NEW.qualified_name
+          OR OLD.docstring IS NOT NEW.docstring
+          OR OLD.signature IS NOT NEW.signature
+        BEGIN
+          INSERT INTO nodes_fts(nodes_fts, rowid, id, name, qualified_name, docstring, signature)
+          VALUES ('delete', OLD.rowid, OLD.id, OLD.name, OLD.qualified_name, OLD.docstring, OLD.signature);
+          INSERT INTO nodes_fts(rowid, id, name, qualified_name, docstring, signature)
+          VALUES (NEW.rowid, NEW.id, NEW.name, NEW.qualified_name, NEW.docstring, NEW.signature);
+        END;
+      `);
     },
   },
 ];

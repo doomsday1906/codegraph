@@ -402,17 +402,11 @@ describe('Incremental sync converges to a full rebuild (CG-33)', INDEXING_TIMEOU
   });
 
   /**
-   * The per-name ceiling in `getResolutionEdgesByTargetName` (500 by default).
-   * Above it a name is generic — `push`, `get`, `join` — one new definition
-   * won't flip most of its references, and rebinding an arbitrary subset would
-   * manufacture wrong edges while costing the most work. It must DECLINE the
-   * name outright, and declining must be lossless.
-   *
-   * The rare name in the same sync is the control: it proves the pass ran and
-   * that the ceiling is what spared the generic one, not a dead rebind pass.
+   * Sync must override the query's ad hoc 500-row default: after a definition
+   * changes, every reference with that name must be rebound so the incremental
+   * graph agrees with a fresh index, even when there are more than 500 callers.
    */
-  it('declines a name over the per-name ceiling instead of rebinding an arbitrary subset', async () => {
-    // Must exceed the 500 default in getResolutionEdgesByTargetName.
+  it('rebinds all changed-name references above the per-name default and matches a rebuild', async () => {
     const OVER_CEILING = 501;
     const callers = Array.from(
       { length: OVER_CEILING },
@@ -455,14 +449,11 @@ describe('Incremental sync converges to a full rebuild (CG-33)', INDEXING_TIMEOU
     expect(result.definitionDelta).toContain('push');
     expect(result.definitionDelta).toContain('tug');
 
-    // `push` is untouched — every edge still there, still on the old target.
-    // This is knowingly divergent from a rebuild; see "Don't chase the
-    // residual" in docs/benchmarks/index-drift-cg33.md.
-    const pushTargets = targetsOf('push');
-    expect(pushTargets).toHaveLength(OVER_CEILING);
-    expect(new Set(pushTargets)).toEqual(new Set(['src/zzz_defs.ts']));
-
-    // `tug` — the control — rebound.
+    const synced = edgeSet();
+    const rebuilt = await rebuildEdgeSet();
+    expect(describeDiff(synced, rebuilt)).toBe('missing from synced: 0, stale in synced: 0');
+    expect(targetsOf('push')).toHaveLength(OVER_CEILING);
+    expect(new Set(targetsOf('push'))).toEqual(new Set(['src/aaa.ts']));
     expect(targetsOf('tug')).toEqual(['src/aaa.ts']);
   });
 

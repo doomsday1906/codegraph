@@ -43,16 +43,22 @@ describe('Orphaned refs sweep (#1187)', () => {
     return [...new Set(cg.getCallers(target.id).map((c) => c.node.filePath))].sort();
   }
 
-  /**
-   * Leave `relPath` in the exact on-disk state a resolution pass killed
-   * mid-run leaves behind: content re-extracted (nodes + refs re-inserted,
-   * old edges cascade-deleted, content hash stamped current) but resolution
-   * never run. The content tweak is needed because re-extraction of
-   * byte-identical content is a no-op; the hash stamp means a later sync
-   * sees NO changed files.
-   */
+  /** Change an actual reference scope, as opposed to adding a comment. */
+  function addInterruptedReference(relPath: string): void {
+    const filePath = path.join(testDir, relPath);
+    const source = fs.readFileSync(filePath, 'utf8');
+    if (relPath === 'bPadding.java') {
+      // Regenerate every reference to keep the large interrupted batch shape.
+      fs.writeFileSync(filePath, source.replaceAll('externalCall()', 'interruptedExternalCall()'));
+      return;
+    }
+    const interruptedCode = relPath.endsWith('.java')
+      ? '\nclass InterruptedRun { void run() { interruptedRunCall(); } }\n'
+      : '\nfunction interruptedRun() { interruptedRunCall(); }\n';
+    fs.writeFileSync(filePath, `${source}${interruptedCode}`);
+  }
+
   async function interruptAfterExtraction(relPath: string): Promise<void> {
-    fs.appendFileSync(path.join(testDir, relPath), '\n// interrupted-run edit\n');
     await cg.indexFiles([relPath]);
   }
 
@@ -66,8 +72,8 @@ describe('Orphaned refs sweep (#1187)', () => {
 
   // Compare call sites and resolution evidence, not just edge counts: a
   // recovery can also silently downgrade confidence without losing a row.
-  function graphSnapshot() {
-    const { db } = createDatabase(path.join(testDir, '.codegraph', 'codegraph.db'), { readOnly: true });
+  function graphSnapshot(root = testDir) {
+    const { db } = createDatabase(path.join(root, '.codegraph', 'codegraph.db'), { readOnly: true });
     try {
       const sorted = (sql: string) => db.prepare(sql).all().map((row) => JSON.stringify(row)).sort();
       return {
@@ -77,6 +83,32 @@ describe('Orphaned refs sweep (#1187)', () => {
       };
     } finally {
       db.close();
+    }
+  }
+
+  async function freshGraphSnapshot(): Promise<ReturnType<typeof graphSnapshot>> {
+    const freshDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-orphan-fresh-'));
+    const copySources = (from: string, to: string): void => {
+      for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
+        if (entry.name === '.codegraph') continue;
+        const sourcePath = path.join(from, entry.name);
+        const targetPath = path.join(to, entry.name);
+        if (entry.isDirectory()) {
+          fs.mkdirSync(targetPath, { recursive: true });
+          copySources(sourcePath, targetPath);
+        } else {
+          fs.copyFileSync(sourcePath, targetPath);
+        }
+      }
+    };
+    copySources(testDir, freshDir);
+    const fresh = CodeGraph.initSync(freshDir);
+    try {
+      await fresh.indexAll();
+      return graphSnapshot(freshDir);
+    } finally {
+      fresh.destroy();
+      fs.rmSync(freshDir, { recursive: true, force: true });
     }
   }
 
@@ -98,8 +130,8 @@ describe('Orphaned refs sweep (#1187)', () => {
       await cg.indexAll();
       const target = cg.getNodesByKind('method').find((n) => n.qualifiedName === 'Base::draw')!;
       expect(callerFiles(target)).toEqual(['zCaller.java']);
-      const clean = graphSnapshot();
-
+      for (const file of ['zCaller.java', 'bPadding.java', 'aTypes.java']) addInterruptedReference(file);
+      const clean = await freshGraphSnapshot();
       for (const file of ['zCaller.java', 'bPadding.java', 'aTypes.java']) {
         await interruptAfterExtraction(file);
       }
@@ -132,8 +164,8 @@ describe('Orphaned refs sweep (#1187)', () => {
       await cg.indexAll();
       const target = findMethod('handleSubmit');
       expect(cg.getIncomingEdges(target.id).filter((e) => e.kind === 'references')).toHaveLength(3);
-      const clean = graphSnapshot();
-
+      addInterruptedReference('form.ts');
+      const clean = await freshGraphSnapshot();
       await interruptAfterExtraction('form.ts');
       // Stop after the final batch has persisted, before the deferred
       // inherited-member pass runs. There are no later batches to hide the
@@ -209,13 +241,14 @@ describe('Orphaned refs sweep (#1187)', () => {
       expect(callerFiles(target)).toContain('src/notify/NotifyBuilder.java');
       expect(cg.getPendingReferenceCount()).toBe(0);
 
-      // Simulate the interrupted run: re-extract the caller (cascade-deleting
-      // its old nodes and edges, re-inserting its refs) and stop before
-      // resolution — exactly the state a killed "Resolving refs" phase
-      // leaves behind.
+      // Re-extract after changing the reference scope, and stop before
+      // resolution — the state a killed "Resolving refs" phase leaves behind.
+      addInterruptedReference('src/notify/NotifyBuilder.java');
+      const fresh = await freshGraphSnapshot();
       await interruptAfterExtraction('src/notify/NotifyBuilder.java');
       expect(cg.getPendingReferenceCount()).toBeGreaterThan(0);
-      expect(callerFiles(target)).not.toContain('src/notify/NotifyBuilder.java');
+      // The unchanged call edge must survive a reference-scope reindex.
+      expect(callerFiles(target)).toContain('src/notify/NotifyBuilder.java');
 
       // The file on disk is unchanged, so this sync re-extracts nothing —
       // pre-fix it returned without touching resolution and the edge stayed
@@ -226,9 +259,11 @@ describe('Orphaned refs sweep (#1187)', () => {
 
       expect(cg.getPendingReferenceCount()).toBe(0);
       expect(callerFiles(target)).toContain('src/notify/NotifyBuilder.java');
+      expect(graphSnapshot()).toEqual(fresh);
     });
 
     it('is idempotent: a second no-change sync stays clean', async () => {
+      addInterruptedReference('src/notify/NotifyBuilder.java');
       await interruptAfterExtraction('src/notify/NotifyBuilder.java');
       await cg.sync();
       const target = findMethod('getSuperVipName');
@@ -263,6 +298,7 @@ describe('Orphaned refs sweep (#1187)', () => {
 
       // Re-extract without resolving: both the resolvable helper() ref and
       // the unresolvable one are back in the table.
+      addInterruptedReference('src/app.ts');
       await interruptAfterExtraction('src/app.ts');
       expect(cg.getPendingReferenceCount()).toBeGreaterThan(0);
 
@@ -308,6 +344,8 @@ describe('Orphaned refs sweep (#1187)', () => {
       await cg.indexAll();
 
       // Re-queue A's refs then B's, in that order.
+      addInterruptedReference('src/a.ts');
+      addInterruptedReference('src/b.ts');
       await interruptAfterExtraction('src/a.ts');
       await interruptAfterExtraction('src/b.ts');
       expect(cg.getPendingReferenceCount()).toBeGreaterThan(0);

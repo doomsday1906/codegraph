@@ -194,3 +194,59 @@ test('renaming a callee drops stale incoming edges and restores unresolved refs'
     cg.close();
   }
 });
+
+async function remapFileNodeIds(
+  cg: Awaited<ReturnType<typeof index>>,
+  remap: Map<string, string>,
+): Promise<void> {
+  const current = cg.getNodesInFile('callee.py');
+  const latest = current.map((node) => ({ ...node, id: remap.get(node.id) ?? node.id }));
+  const queries = (cg as unknown as { queries: { reindexFileNodesInPlace: (...args: unknown[]) => void } }).queries;
+  const db = cg.db.getDb();
+  db.transaction(() => {
+    queries.reindexFileNodesInPlace('callee.py', latest, [], new Set(), new Set(), [], [], remap);
+  })();
+}
+
+test('lineage ID moves drain a chain from the free destination backward', async () => {
+  const root = project();
+  write(root, 'callee.py', initialCallee);
+  write(root, 'caller.py', caller);
+  const cg = await index(root);
+  try {
+    const methods = cg.getNodesInFile('callee.py').filter((node) => node.kind === 'function');
+    expect(methods).toHaveLength(2);
+    const [first, second] = methods;
+    const freeId = 'function:chain-destination';
+    await remapFileNodeIds(cg, new Map([[first!.id, second!.id], [second!.id, freeId]]));
+
+    const ids = new Set(cg.getNodesInFile('callee.py').map((node) => node.id));
+    expect(ids).toContain(second!.id);
+    expect(ids).toContain(freeId);
+    expect(ids).not.toContain(first!.id);
+    expect(cg.db.getDb().prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+  } finally {
+    cg.close();
+  }
+});
+
+test('lineage ID moves break a cycle with one temporary identity', async () => {
+  const root = project();
+  write(root, 'callee.py', initialCallee);
+  write(root, 'caller.py', caller);
+  const cg = await index(root);
+  try {
+    const methods = cg.getNodesInFile('callee.py').filter((node) => node.kind === 'function');
+    expect(methods).toHaveLength(2);
+    const [first, second] = methods;
+    await remapFileNodeIds(cg, new Map([[first!.id, second!.id], [second!.id, first!.id]]));
+
+    const ids = new Set(cg.getNodesInFile('callee.py').map((node) => node.id));
+    expect(ids).toContain(first!.id);
+    expect(ids).toContain(second!.id);
+    expect([...ids].some((id) => id.startsWith('__codegraph_reindex__:'))).toBe(false);
+    expect(cg.db.getDb().prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+  } finally {
+    cg.close();
+  }
+});

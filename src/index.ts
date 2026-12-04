@@ -1123,7 +1123,7 @@ export class CodeGraph {
             // matches, this is one indexed lookup.
             const tRetry = Date.now();
             const retryable = this.queries.getRetryableFailedReferences(
-              result.definitionAddedNames ?? []
+              result.definitionAddedNames ?? [], Number.MAX_SAFE_INTEGER
             );
             if (retryable.length > 0) {
               options.onProgress?.({
@@ -1192,7 +1192,7 @@ export class CodeGraph {
             rebindNames,
             (result.changedFilePaths ?? []).filter((filePath) => !resolutionReusedFiles.has(filePath))
           );
-          const retryable = this.queries.getRetryableFailedReferences(rebindNames);
+          const retryable = this.queries.getRetryableFailedReferences(rebindNames, Number.MAX_SAFE_INTEGER);
           const references = new Map<string, UnresolvedReference>();
           const keyForReference = (ref: UnresolvedReference): string =>
             `${ref.fromNodeId}\0${ref.referenceName}\0${ref.referenceKind}\0${ref.line}\0${ref.column}`;
@@ -1312,10 +1312,12 @@ export class CodeGraph {
               ? changedPaths
               : this.queries.getSynthesisAffectedFiles(scopeSeedPaths, uniqueNames));
             if (uniqueNames.length > 0) {
-              for (const ref of this.queries.getRetryableFailedReferences(uniqueNames)) {
+              for (const ref of this.queries.getRetryableFailedReferences(uniqueNames, Number.MAX_SAFE_INTEGER)) {
                 if (ref.filePath) filePaths.add(ref.filePath);
               }
-              for (const edge of this.queries.getResolutionEdgesByTargetName(uniqueNames)) filePaths.add(edge.sourceFilePath);
+              for (const edge of this.queries.getResolutionEdgesByTargetName(uniqueNames, Number.MAX_SAFE_INTEGER)) {
+                filePaths.add(edge.sourceFilePath);
+              }
             }
             // Keep synthesis scoped to rows connected to changed files and
             // definitions, even when a large change set fans into many files.

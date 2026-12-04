@@ -3773,7 +3773,12 @@ export class ExtractionOrchestrator {
   ): { references: UnresolvedReference[]; count: number } {
     if (definitionDelta.length === 0) return { references: [], count: 0 };
     const alreadyFresh = new Set(changedFilePaths);
-    const candidates = this.queries.getResolutionEdgesByTargetName(definitionDelta);
+    // A changed definition can change any reference bound to that name. The
+    // query's default ceiling is useful for ad hoc callers, but skipping an
+    // arbitrary subset here leaves sync divergent from a full index.
+    const candidates = this.queries.getResolutionEdgesByTargetName(
+      definitionDelta, Number.MAX_SAFE_INTEGER
+    );
 
     const refs: UnresolvedReference[] = [];
     const structuralEdgeIds: number[] = [];

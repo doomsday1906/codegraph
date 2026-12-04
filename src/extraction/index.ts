@@ -3213,6 +3213,7 @@ export class ExtractionOrchestrator {
     const failedRowsToRetryInPlace = new Set<number>();
     const preservedReferenceMoves = new Map<number, { rowId: number; fromNodeId: string; line: number; column: number }>();
     const existingUnresolvedRefs = existingFile ? this.queries.getFileUnresolvedReferences(filePath) : [];
+    const resolutionEdgesToCarry: Edge[] = [];
     let mappedOldReferenceKey: ((old: UnresolvedReference) => string | null) | null = null;
     if (existingFile && changedRanges !== null && changedRanges.length > 0) {
       const changedScopes = changedReferenceScopes(validNodes, changedRanges, content);
@@ -3265,6 +3266,16 @@ export class ExtractionOrchestrator {
             source.startLine >= scope.startLine && source.endLine <= scope.endLine
           ));
         if (affected || ref.candidates) {
+          if (affected) {
+            const key = referenceIdentity(ref.fromNodeId, ref.referenceName, ref.referenceKind, ref.line, ref.column);
+            // Keep a resolved row until this sync's resolver knows the new
+            // target. reconcileResolutionEdges can then update the existing
+            // edge in place or remove it if the reference no longer resolves.
+            // Deleting and reinserting an unchanged target dirties every edge
+            // index twice for a source line that merely moved.
+            const oldEdges = oldEdgesByIdentity.get(key);
+            if (oldEdges) resolutionEdgesToCarry.push(...oldEdges);
+          }
           pending.push(ref);
           continue;
         }
@@ -3406,6 +3417,12 @@ export class ExtractionOrchestrator {
         else candidates.set(key, [edge]);
       }
       for (const { edges } of reusableEdges) for (const edge of edges) {
+        const key = edgeMatchKey(edge);
+        const group = candidates.get(key);
+        if (group) group.push(edge);
+        else candidates.set(key, [edge]);
+      }
+      for (const edge of resolutionEdgesToCarry) {
         const key = edgeMatchKey(edge);
         const group = candidates.get(key);
         if (group) group.push(edge);

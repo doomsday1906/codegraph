@@ -125,6 +125,54 @@ test('same-line reindex keeps every incoming edge row and matches a fresh full i
   }
 });
 
+test('reindex reserves exact IDs when duplicate import identities exchange signatures', async () => {
+  const root = project();
+  write(root, 'guard.ts', 'export function left() { return 1; }\nexport function right() { return 2; }\n');
+  write(root, 'consumer.ts', [
+    "import { left } from './guard';",
+    "import { right } from './guard';",
+    'export function useBoth() { return left() + right(); }',
+    '',
+  ].join('\n'));
+  const cg = await index(root);
+  try {
+    const db = cg.db.getDb();
+    const importRows = () => db.prepare(`SELECT id, kind, name, signature FROM nodes
+      WHERE file_path = 'consumer.ts' AND kind = 'import' ORDER BY id`).all() as Array<{
+        id: string; kind: string; name: string; signature: string | null;
+      }>;
+    const before = importRows();
+    expect(before).toHaveLength(2);
+    expect(new Set(before.map(({ name }) => name))).toEqual(new Set(['./guard']));
+
+    write(root, 'consumer.ts', [
+      "import { right } from './guard';",
+      "import { left } from './guard';",
+      'export function useBoth() { return left() + right(); }',
+      '',
+    ].join('\n'));
+    await cg.sync();
+
+    const after = importRows();
+    expect(after.map(({ id }) => id)).toEqual(before.map(({ id }) => id));
+    expect(after.map(({ signature }) => signature)).toEqual([...before].reverse().map(({ signature }) => signature));
+    expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+
+    const freshRoot = project();
+    for (const file of ['guard.ts', 'consumer.ts']) {
+      write(freshRoot, file, fs.readFileSync(path.join(root, file), 'utf8'));
+    }
+    const fresh = await index(freshRoot);
+    try {
+      expect(graph(db)).toEqual(graph(fresh.db.getDb()));
+    } finally {
+      fresh.close();
+    }
+  } finally {
+    cg.close();
+  }
+});
+
 test('same-line reindex backfills missing name segments for the re-indexed file', async () => {
   const root = project();
   write(root, 'callee.py', initialCallee);

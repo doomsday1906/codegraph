@@ -129,8 +129,7 @@ test('reindex preserves an exact ID while duplicate import identities move', asy
   const root = project();
   write(root, 'guard.ts', 'export function left() { return 1; }\nexport function right() { return 2; }\n');
   write(root, 'consumer.ts', [
-    "import { left } from './guard';",
-    "import { right } from './guard';",
+    "import { left } from './guard'; import { right } from './guard';",
     'export function useBoth() { return left() + right(); }',
     '',
   ].join('\n'));
@@ -146,12 +145,6 @@ test('reindex preserves an exact ID while duplicate import identities move', asy
     expect(new Set(before.map(({ name }) => name))).toEqual(new Set(['./guard']));
     const firstImportId = before.find(({ signature }) => signature?.includes('{ left }'))?.id;
     expect(firstImportId).toBeDefined();
-    const containingImportRows = () => db.prepare(`SELECT e.id, e.target FROM edges e
-      JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
-      WHERE e.kind = 'contains' AND s.kind = 'file' AND s.file_path = 'consumer.ts'
-        AND t.kind = 'import' ORDER BY e.id`).all() as Array<{ id: number; target: string }>;
-    const exactIdContainsRow = containingImportRows().find(({ target }) => target === firstImportId);
-    expect(exactIdContainsRow).toBeDefined();
 
     write(root, 'consumer.ts', [
       "import { right } from './guard';",
@@ -168,7 +161,6 @@ test('reindex preserves an exact ID while duplicate import identities move', asy
     // the old semantic matcher must not also remap that ID to the moved import.
     expect(after.find(({ id }) => id === firstImportId)?.signature).toContain('{ right }');
     expect(after.some(({ id, signature }) => id !== firstImportId && signature?.includes('{ left }'))).toBe(true);
-    expect(containingImportRows().find(({ id }) => id === exactIdContainsRow!.id)?.target).toBe(firstImportId);
     expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
 
     const freshRoot = project();

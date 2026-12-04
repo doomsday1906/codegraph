@@ -187,7 +187,7 @@ describe('Incremental sync converges to a full rebuild (CG-33)', INDEXING_TIMEOU
     expect(targets).toEqual(['src/alpha.ts']);
   });
 
-  it('rolls back edge deletion when requeueing its reference is interrupted', async () => {
+  it('rolls back in-place edge retargeting when re-resolution is interrupted', async () => {
     write('src/caller.ts', `export function run(): number {\n  return pct(1);\n}\n`);
     write('src/zeta.ts', `export function pct(n: number): number {\n  return n;\n}\n`);
     cg = CodeGraph.initSync(testDir, { config: { include: ['**/*.ts'], exclude: [] } });
@@ -206,9 +206,9 @@ describe('Incremental sync converges to a full rebuild (CG-33)', INDEXING_TIMEOU
         )
         .get() as { source: string; target: string; kind: string };
       db.exec(
-        `CREATE TRIGGER interrupt_pct_requeue
-         BEFORE INSERT ON unresolved_refs
-         WHEN NEW.reference_name = 'pct'
+        `CREATE TRIGGER interrupt_pct_retarget
+         BEFORE UPDATE OF target ON edges
+         WHEN OLD.kind = 'calls'
          BEGIN
            SELECT RAISE(ABORT, 'forced rebind interruption');
          END;`
@@ -219,7 +219,7 @@ describe('Incremental sync converges to a full rebuild (CG-33)', INDEXING_TIMEOU
     write('src/alpha.ts', `export function pct(n: number): number {\n  return n * 2;\n}\n`);
     await expect(cg.sync()).rejects.toThrow(/forced rebind interruption/);
 
-    // A failed requeue leaves the last committed graph answer untouched.
+    // A failed retarget leaves the last committed graph answer untouched.
     expect(edgeSet().has(originalEdge)).toBe(true);
     const queued = withDb(
       (db) =>

@@ -953,15 +953,33 @@ export class QueryBuilder {
       );
     }
 
-    const updateEdge = this.db.prepare(`UPDATE OR IGNORE edges
-      SET source = ?, target = ?, kind = ?, metadata = ?, line = ?, col = ?, provenance = ?
-      WHERE id = ?`);
+    const currentEdges = new Map<number, EdgeRow>();
+    if (reindexedEdges.length > 0) {
+      const rows = this.db.prepare(
+        `SELECT * FROM edges WHERE id IN (${reindexedEdges.map(() => '?').join(',')})`
+      ).all(...reindexedEdges.map(({ edgeId }) => edgeId)) as EdgeRow[];
+      for (const row of rows) currentEdges.set(row.id, row);
+    }
     for (const { edgeId, edge } of reindexedEdges) {
-      const result = updateEdge.run(
-        edge.source, edge.target, edge.kind,
-        edge.metadata == null ? null : JSON.stringify(edge.metadata),
-        edge.line ?? null, edge.column ?? null, edge.provenance ?? null, edgeId
-      );
+      const old = currentEdges.get(edgeId);
+      if (!old) continue;
+      const values: Array<[keyof EdgeRow, unknown]> = [
+        ['source', edge.source], ['target', edge.target], ['kind', edge.kind],
+        ['metadata', edge.metadata == null ? null : JSON.stringify(edge.metadata)],
+        ['line', edge.line ?? null], ['col', edge.column ?? null], ['provenance', edge.provenance ?? null],
+      ];
+      const assignments: string[] = [];
+      const params: unknown[] = [];
+      for (const [column, value] of values) {
+        const previous = old[column];
+        if (previous !== value) {
+          assignments.push(`${column} = ?`);
+          params.push(value);
+        }
+      }
+      if (assignments.length === 0) continue;
+      const result = this.db.prepare(`UPDATE OR IGNORE edges SET ${assignments.join(', ')} WHERE id = ?`)
+        .run(...params, edgeId);
       // Another stored row already carries this exact relationship. Keep one
       // copy and drop the old identity rather than making the replacement
       // visible twice.

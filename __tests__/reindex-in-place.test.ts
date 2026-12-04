@@ -145,6 +145,8 @@ test('reindex preserves an exact ID while duplicate import identities move', asy
     expect(new Set(before.map(({ name }) => name))).toEqual(new Set(['./guard']));
     const firstImportId = before.find(({ signature }) => signature?.includes('{ left }'))?.id;
     expect(firstImportId).toBeDefined();
+    const firstImportRow = db.prepare('SELECT rowid FROM nodes WHERE id = ?').get(firstImportId);
+    expect(firstImportRow).toBeDefined();
 
     write(root, 'consumer.ts', [
       "import { right } from './guard';",
@@ -160,6 +162,7 @@ test('reindex preserves an exact ID while duplicate import identities move', asy
     // The first line keeps its old ID, now with the other import's signature;
     // the old semantic matcher must not also remap that ID to the moved import.
     expect(after.find(({ id }) => id === firstImportId)?.signature).toContain('{ right }');
+    expect(db.prepare('SELECT rowid FROM nodes WHERE id = ?').get(firstImportId)).toEqual(firstImportRow);
     expect(after.some(({ id, signature }) => id !== firstImportId && signature?.includes('{ left }'))).toBe(true);
     expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
 

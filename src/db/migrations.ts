@@ -9,7 +9,7 @@ import { SqliteDatabase } from './sqlite-adapter';
 /**
  * Current schema version
  */
-export const CURRENT_SCHEMA_VERSION = 14;
+export const CURRENT_SCHEMA_VERSION = 15;
 
 /**
  * Migration definition
@@ -257,6 +257,31 @@ const migrations: Migration[] = [
         AFTER UPDATE OF id, name, qualified_name, docstring, signature ON nodes
         WHEN OLD.id IS NOT NEW.id
           OR OLD.name IS NOT NEW.name
+          OR OLD.qualified_name IS NOT NEW.qualified_name
+          OR OLD.docstring IS NOT NEW.docstring
+          OR OLD.signature IS NOT NEW.signature
+        BEGIN
+          INSERT INTO nodes_fts(nodes_fts, rowid, id, name, qualified_name, docstring, signature)
+          VALUES ('delete', OLD.rowid, OLD.id, OLD.name, OLD.qualified_name, OLD.docstring, OLD.signature);
+          INSERT INTO nodes_fts(rowid, id, name, qualified_name, docstring, signature)
+          VALUES (NEW.rowid, NEW.id, NEW.name, NEW.qualified_name, NEW.docstring, NEW.signature);
+        END;
+      `);
+    },
+  },
+  {
+    version: 15,
+    description: 'Skip FTS rewrites for node ID-only changes',
+    up: (db) => {
+      // Node IDs include source line numbers. A line shift changes IDs even
+      // when the searchable name, qualified name, docs and signature are
+      // unchanged. Re-tokenizing those potentially large text fields for an
+      // identity-only change rewrites far more than the changed graph rows.
+      db.exec(`
+        DROP TRIGGER IF EXISTS nodes_au;
+        CREATE TRIGGER nodes_au
+        AFTER UPDATE OF id, name, qualified_name, docstring, signature ON nodes
+        WHEN OLD.name IS NOT NEW.name
           OR OLD.qualified_name IS NOT NEW.qualified_name
           OR OLD.docstring IS NOT NEW.docstring
           OR OLD.signature IS NOT NEW.signature

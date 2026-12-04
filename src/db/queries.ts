@@ -1706,6 +1706,22 @@ export class QueryBuilder {
     const kinds = mergedKinds;
     const languages = mergedLanguages;
 
+    // Node IDs are opaque identities, not searchable symbol text. Keep their
+    // useful exact-lookup behavior when querying an ID directly, while normal
+    // text search below excludes the ID column so stale ID tokens from a
+    // line-only node move cannot return a false match.
+    if (/^[a-z][a-z0-9_-]*:[a-f0-9]{32}$/i.test(text)) {
+      const node = this.getNodeById(text);
+      if (!node || offset > 0 || limit === 0) return [];
+      if ((!kinds?.length || kinds.includes(node.kind)) &&
+          (!languages?.length || languages.includes(node.language)) &&
+          (!pathFilters.length || pathFilters.every((filter) => node.filePath.toLowerCase().includes(filter.toLowerCase()))) &&
+          (!nameFilters.length || nameFilters.every((filter) => node.name.toLowerCase().includes(filter.toLowerCase())))) {
+        return [{ node, score: 1 }];
+      }
+      return [];
+    }
+
     // First try FTS5 with prefix matching (skip if FTS5 not available, #1532)
     let results = text
       ? (this._fts5Available !== false ? this.searchNodesFTS(text, { kinds, languages, limit, offset }) : [])
@@ -1973,15 +1989,24 @@ export class QueryBuilder {
     // so treat it as whitespace before the strip step. Otherwise queries
     // like `stage_apply::run` collapse to `stage_applyrun` (the colons
     // are stripped without splitting) and find nothing. See #173.
-    const ftsQuery = query
+    const terms = query
       .replace(/::/g, ' ') // Rust/C++/Ruby qualifier separator
       .replace(/['"*():^]/g, '') // Remove FTS5 special chars
       .split(/\s+/)
       .filter(term => term.length > 0)
       // Strip FTS5 boolean operators to prevent query manipulation
       .filter(term => !/^(AND|OR|NOT|NEAR)$/i.test(term))
-      .map(term => `"${term}"*`) // Prefix match each term
-      .join(' OR ');
+      .map(term => `"${term}"*`); // Prefix match each term
+
+    // Keep ID out of the searchable fields: its BM25 weight is zero and it is
+    // an opaque line-derived identity. This also lets ID-only node updates
+    // leave FTS postings untouched without changing user text search.
+    const ftsQuery = terms.flatMap((term) => [
+      `name : ${term}`,
+      `qualified_name : ${term}`,
+      `docstring : ${term}`,
+      `signature : ${term}`,
+    ]).join(' OR ');
 
     if (!ftsQuery) {
       return [];

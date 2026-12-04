@@ -136,8 +136,7 @@ END;
 
 CREATE TRIGGER IF NOT EXISTS nodes_au
 AFTER UPDATE OF id, name, qualified_name, docstring, signature ON nodes
-WHEN OLD.id IS NOT NEW.id
-  OR OLD.name IS NOT NEW.name
+WHEN OLD.name IS NOT NEW.name
   OR OLD.qualified_name IS NOT NEW.qualified_name
   OR OLD.docstring IS NOT NEW.docstring
   OR OLD.signature IS NOT NEW.signature

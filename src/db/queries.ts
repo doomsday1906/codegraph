@@ -838,7 +838,7 @@ export class QueryBuilder {
     const oldIdByNewId = new Map([...idRemap].map(([oldId, newId]) => [newId, oldId]));
     const matchedOldIds = new Set<string>();
     const inserted: Node[] = [];
-    const renamed: Array<{ node: Node; old: NodeRow; temporaryId: string }> = [];
+    const renamed: Array<{ node: Node; old: NodeRow }> = [];
     const segmentRows: unknown[][] = [];
     const now = Date.now();
     for (const node of latest.values()) {
@@ -852,7 +852,7 @@ export class QueryBuilder {
       // row already present costs no write).
       if (this.isSegmentableKind(node.kind)) this.collectNameSegmentRows(node.name, segmentRows);
       if (old.id !== node.id) {
-        renamed.push({ node, old, temporaryId: `__codegraph_reindex__:${randomUUID()}` });
+        renamed.push({ node, old });
       }
     }
 
@@ -867,29 +867,55 @@ export class QueryBuilder {
       for (const id of gone) deleteNode.run(id);
     }
 
-    // Move changed IDs through unique temporary keys so swaps and collisions
-    // among paired declarations do not depend on iteration order. Keeping the
-    // table rowid lets its secondary indexes stay in place; nodes_au skips
-    // these ID-only changes because user text is unchanged.
+    // Move IDs whose destination is free first. Cascading each ID through a
+    // temporary key also rewrites every referring edge and unresolved row, so
+    // doing that for all moved nodes doubles the largest part of a line-shift
+    // reindex. Only a cycle needs one temporary key to free a destination.
     const updateId = this.db.prepare('UPDATE nodes SET id = ? WHERE id = ?');
-    for (const entry of renamed) updateId.run(entry.temporaryId, entry.old.id);
-    for (const { node, old, temporaryId } of renamed) {
-      const values = nodeRowValues(node);
+    const occupiedIds = new Set(existing.keys());
+    for (const id of gone) occupiedIds.delete(id);
+    const pendingMoves = new Map(renamed.map((entry) => [entry.old.id, entry]));
+    const updateRenamedNode = (fromId: string, toId: string, entry: { node: Node; old: NodeRow }): void => {
+      const values = nodeRowValues(entry.node);
       const changed: string[] = [];
       const params: unknown[] = [];
       for (let c = 1; c < NODE_COLUMNS.length - 1; c++) { // skip id and updated_at
         const column = NODE_COLUMNS[c]!;
-        if ((old as unknown as Record<string, unknown>)[column] !== values[c]) {
+        if ((entry.old as unknown as Record<string, unknown>)[column] !== values[c]) {
           changed.push(`${column} = ?`);
           params.push(values[c]);
         }
       }
-      changed.unshift('id = ?');
-      params.unshift(node.id);
-      this.db.prepare(`UPDATE nodes SET ${changed.join(', ')}, updated_at = ? WHERE id = ?`)
-        .run(...params, node.updatedAt ?? now, temporaryId);
-      this.nodeCache.delete(node.id);
+      const assignments = ['id = ?', ...changed, 'updated_at = ?'];
+      this.db.prepare(`UPDATE nodes SET ${assignments.join(', ')} WHERE id = ?`)
+        .run(toId, ...params, entry.node.updatedAt ?? now, fromId);
+      this.nodeCache.delete(toId);
+    };
+    while (pendingMoves.size > 0) {
+      const move = [...pendingMoves].find(([, entry]) => !occupiedIds.has(entry.node.id));
+      if (move) {
+        const [oldId, entry] = move;
+        updateRenamedNode(oldId, entry.node.id, entry);
+        occupiedIds.delete(oldId);
+        occupiedIds.add(entry.node.id);
+        pendingMoves.delete(oldId);
+        continue;
+      }
+
+      // No destination is free: a valid one-to-one remap must contain a cycle.
+      // If a destination belongs to an unchanged row, fail instead of moving
+      // unrelated rows through temporary IDs indefinitely.
+      const cycle = [...pendingMoves].find(([, entry]) => pendingMoves.has(entry.node.id));
+      if (!cycle) throw new Error('Reindexed node identity collides with an unchanged node');
+      const [oldId, entry] = cycle;
+      const temporaryId = `__codegraph_reindex__:${randomUUID()}`;
+      updateId.run(temporaryId, oldId);
+      occupiedIds.delete(oldId);
+      occupiedIds.add(temporaryId);
+      pendingMoves.delete(oldId);
+      pendingMoves.set(temporaryId, entry);
     }
+
     for (const node of latest.values()) {
       const oldId = oldIdByNewId.get(node.id) ?? node.id;
       const old = existing.get(oldId);

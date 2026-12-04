@@ -802,7 +802,8 @@ export class QueryBuilder {
     incomingMoves: ReadonlyArray<{ edgeId: number; from: string; target: string | null }>,
     preservedEdgeIds: ReadonlySet<number> = new Set(),
     preservedUnresolvedRefIds: ReadonlySet<number> = new Set(),
-    reindexedEdges: ReadonlyArray<{ edgeId: number; edge: Edge }> = []
+    reindexedEdges: ReadonlyArray<{ edgeId: number; edge: Edge }> = [],
+    referenceMoves: ReadonlyArray<{ rowId: number; fromNodeId: string; line: number; column: number }> = []
   ): void {
     const fileNodes = `SELECT id FROM nodes WHERE file_path = ?`;
     const edgePreserve = preservedEdgeIds.size > 0
@@ -859,6 +860,16 @@ export class QueryBuilder {
       '(?,?)',
       segmentRows
     );
+
+    const moveReference = this.db.prepare(`UPDATE unresolved_refs
+      SET from_node_id = ?, line = ?, col = ?
+      WHERE id = ? AND (from_node_id != ? OR line != ? OR col != ?)`);
+    for (const move of referenceMoves) {
+      moveReference.run(
+        move.fromNodeId, move.line, move.column, move.rowId,
+        move.fromNodeId, move.line, move.column
+      );
+    }
 
     const updateEdge = this.db.prepare(`UPDATE OR IGNORE edges
       SET source = ?, target = ?, kind = ?, metadata = ?, line = ?, col = ?, provenance = ?
@@ -2329,6 +2340,11 @@ export class QueryBuilder {
     return !!this.db.prepare('SELECT 1 FROM synthesis_inputs WHERE file_path = ?').get(filePath);
   }
 
+  getSynthesisInputFiles(): string[] {
+    return (this.db.prepare('SELECT file_path FROM synthesis_inputs ORDER BY file_path').all() as Array<{ file_path: string }>)
+      .map((row) => row.file_path);
+  }
+
   replaceSynthesisInputs(files: string[]): void {
     this.db.transaction(() => {
       this.db.exec('DELETE FROM synthesis_inputs');
@@ -2420,7 +2436,7 @@ export class QueryBuilder {
       const key = identity(ref.fromNodeId, ref.referenceName, ref.referenceKind, ref.line, ref.column);
       uniqueRefs.set(key, ref);
     }
-    const existingByIdentity = new Map<string, number[]>();
+    const existingByIdentity = new Map<string, EdgeRow[]>();
     const refsBySource = new Map<string, Set<string>>();
     for (const [key, ref] of uniqueRefs) {
       const keys = refsBySource.get(ref.fromNodeId);
@@ -2436,7 +2452,7 @@ export class QueryBuilder {
       for (const row of rows) {
         const edge = rowToEdge(row);
         const key = keyForEdge(edge);
-        if (key && refsBySource.get(edge.source)?.has(key)) existingByIdentity.get(key)?.push(row.id);
+        if (key && refsBySource.get(edge.source)?.has(key)) existingByIdentity.get(key)?.push(row);
       }
     }
 
@@ -2447,20 +2463,27 @@ export class QueryBuilder {
     const inserts: Edge[] = [];
     this.db.transaction(() => {
       for (const [key] of uniqueRefs) {
-        const oldIds = existingByIdentity.get(key) ?? [];
+        const oldRows = existingByIdentity.get(key) ?? [];
         const newEdges = freshByIdentity.get(key) ?? [];
-        const paired = Math.min(oldIds.length, newEdges.length);
+        const paired = Math.min(oldRows.length, newEdges.length);
         for (let i = 0; i < paired; i++) {
           const edge = newEdges[i]!;
-          const id = oldIds[i]!;
+          const old = oldRows[i]!;
+          const metadata = edge.metadata == null ? null : JSON.stringify(edge.metadata);
+          // Resolver rebinds commonly confirm the same target. Avoid touching
+          // the row and its seven secondary-index entries in that case.
+          if (
+            old.source === edge.source && old.target === edge.target && old.kind === edge.kind &&
+            old.metadata === metadata && old.line === (edge.line ?? null) &&
+            old.col === (edge.column ?? null) && old.provenance === (edge.provenance ?? null)
+          ) continue;
           const result = update.run(
             edge.source, edge.target, edge.kind,
-            edge.metadata == null ? null : JSON.stringify(edge.metadata),
-            edge.line ?? null, edge.column ?? null, edge.provenance ?? null, id
+            metadata, edge.line ?? null, edge.column ?? null, edge.provenance ?? null, old.id
           );
-          if (Number(result.changes) === 0) remove.run(id);
+          if (Number(result.changes) === 0) remove.run(old.id);
         }
-        for (const id of oldIds.slice(paired)) remove.run(id);
+        for (const row of oldRows.slice(paired)) remove.run(row.id);
         if (newEdges.length > paired) inserts.push(...newEdges.slice(paired));
         freshByIdentity.delete(key);
         existingByIdentity.delete(key);
@@ -2722,7 +2745,7 @@ export class QueryBuilder {
    * An ancestor outside the index (`React.Component`, `stream.Transform`, a
    * framework interface) leaves no edge, only this `extends` / `implements`
    * row, so it is the one record that such an ancestor exists (#1973).
-   * Chunked probe over `idx_unresolved_from_node`.
+   * Chunked probe over the from_node_id prefix of `idx_unresolved_from_name`.
    */
   getUnresolvedSupertypeSourcesAmong(nodeIds: Iterable<string>): Set<string> {
     const unique = [...new Set(nodeIds)];
@@ -3264,7 +3287,7 @@ export class QueryBuilder {
    * instantiates, extends, implements, overrides, type_of, returns,
    * decorates — exactly what {@link GraphTraverser.getImpactRadius} traverses.
    * `contains` is excluded: a parent containing a symbol does not *depend* on
-   * it. One indexed query (idx_nodes_file_path + idx_edges_target_kind).
+   * it. One indexed query (idx_nodes_file_line + idx_edges_target_kind).
    */
   getDependentFilePaths(filePath: string): string[] {
     const sql = `SELECT DISTINCT src.file_path AS fp
@@ -4252,14 +4275,13 @@ export class QueryBuilder {
     return changed;
   }
 
-  /**
-   * Replace resolution edges with their original unresolved references as one
-   * transaction. If ref insertion fails, the edge deletion is rolled back.
-   */
-  replaceResolutionEdgesWithUnresolvedRefs(
-    edgeIds: number[],
-    refs: UnresolvedReference[]
-  ): number {
+  /** Queue resolution refs without deleting their current edges up front. */
+  enqueueResolutionRefs(refs: UnresolvedReference[]): void {
+    this.insertUnresolvedRefsBatch(refs);
+  }
+
+  /** Replace structural type edges with durable pending refs before rebind. */
+  replaceResolutionEdgesWithUnresolvedRefs(edgeIds: number[], refs: UnresolvedReference[]): number {
     return this.db.transaction(() => {
       const changed = this.deleteEdgesByIds(edgeIds);
       this.insertUnresolvedRefsBatch(refs);
@@ -4281,6 +4303,28 @@ export class QueryBuilder {
         .prepare(`SELECT DISTINCT name FROM nodes WHERE file_path IN (${placeholders})`)
         .all(...chunk) as Array<{ name: string }>;
       for (const row of rows) names.add(row.name);
+    }
+    return [...names];
+  }
+
+  /** Names referenced by edges or unresolved rows whose call sites are in files. */
+  getReferenceNamesByFiles(filePaths: string[]): string[] {
+    if (filePaths.length === 0) return [];
+    const names = new Set<string>();
+    for (let i = 0; i < filePaths.length; i += SQLITE_PARAM_CHUNK_SIZE) {
+      const chunk = filePaths.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = this.db.prepare(`
+        SELECT DISTINCT json_extract(e.metadata, '$.refName') AS name
+          FROM edges e JOIN nodes src ON src.id = e.source
+         WHERE src.file_path IN (${placeholders})
+           AND json_valid(e.metadata)
+           AND json_type(e.metadata, '$.refName') = 'text'
+        UNION
+        SELECT DISTINCT reference_name AS name FROM unresolved_refs
+         WHERE file_path IN (${placeholders})
+      `).all(...chunk, ...chunk) as Array<{ name: string | null }>;
+      for (const row of rows) if (row.name) names.add(row.name);
     }
     return [...names];
   }

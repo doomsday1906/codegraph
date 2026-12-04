@@ -1548,6 +1548,23 @@ export class ReferenceResolver {
     const PERSIST_CHUNK = 1000;
     const edges = this.createEdges(result.resolved);
     const attempted = [...result.resolved.map((ref) => ref.original), ...result.unresolved];
+    // Stale-edge rebinds resolve directly from their compact in-memory list.
+    // Keep only genuinely unresolved call sites as durable failed rows before
+    // reconciliation can remove their old edges; pending_rebind_names lets a
+    // later sync reconstruct the remaining candidates after interruption.
+    const failedWithoutRows = this.nonDeferredFailures(result.unresolved)
+      .filter((ref) => ref.rowId == null)
+      .map((ref) => ({
+        fromNodeId: ref.fromNodeId,
+        referenceName: ref.referenceName,
+        referenceKind: ref.referenceKind,
+        line: ref.line,
+        column: ref.column,
+        filePath: ref.filePath,
+        language: ref.language,
+        candidates: ref.candidates,
+      }));
+    if (failedWithoutRows.length > 0) this.queries.insertUnresolvedRefsBatch(failedWithoutRows, 'failed');
     this.queries.reconcileResolutionEdges(edges, attempted);
     for (let i = 0; i < edges.length; i += PERSIST_CHUNK) await maybeYield();
 

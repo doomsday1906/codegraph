@@ -22,6 +22,10 @@ export class SynthesisStage {
       this.db.pragma('foreign_keys = ON');
       this.db.pragma('synchronous = NORMAL');
       this.db.pragma('wal_autocheckpoint = 0');
+      // Synthesis overlays and their indexes are disposable scratch state.
+      // Keep them in RAM instead of writing SQLite temp files during every
+      // incremental synthesis refresh.
+      this.db.pragma('temp_store = MEMORY');
       const keepUnaffectedSynthesis = scope ? ` OR NOT (${this.affectedEdgeSql('e')})` : '';
       this.db.exec(`
         CREATE TEMP TABLE synthesis_inputs (file_path TEXT PRIMARY KEY);

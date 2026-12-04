@@ -9,7 +9,7 @@ import { SqliteDatabase } from './sqlite-adapter';
 /**
  * Current schema version
  */
-export const CURRENT_SCHEMA_VERSION = 11;
+export const CURRENT_SCHEMA_VERSION = 13;
 
 /**
  * Migration definition
@@ -214,6 +214,33 @@ const migrations: Migration[] = [
           ON edges(CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.registeredAt') END)
           WHERE CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.synthesizedBy') END IS NOT NULL;
       `);
+    },
+  },
+  {
+    version: 12,
+    description: 'Reduce redundant node and unresolved-reference indexes',
+    up: (db) => {
+      // idx_nodes_file_line and idx_unresolved_from_name have file_path and
+      // from_node_id as their respective leftmost columns, so SQLite can use
+      // them for the narrower lookups as well. Keeping the standalone indexes
+      // adds a second B-tree update to each node/ref mutation.
+      db.exec(`
+        DROP INDEX IF EXISTS idx_nodes_file_path;
+        DROP INDEX IF EXISTS idx_unresolved_from_node;
+        DROP INDEX IF EXISTS idx_unresolved_status;
+        CREATE INDEX IF NOT EXISTS idx_unresolved_pending
+          ON unresolved_refs(id) WHERE status = 'pending';
+      `);
+    },
+  },
+  {
+    version: 13,
+    description: 'Drop the unused edge provenance index',
+    up: (db) => {
+      // Provenance-filtered resolution reads are already constrained by the
+      // source or target edge indexes. The standalone index has no query path
+      // that reads it and adds another B-tree write to every edge mutation.
+      db.exec('DROP INDEX IF EXISTS idx_edges_provenance');
     },
   },
 ];

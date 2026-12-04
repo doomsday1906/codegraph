@@ -253,15 +253,13 @@ export class DatabaseConnection {
     'idx_nodes_kind',
     'idx_nodes_name',
     'idx_nodes_qualified_name',
-    'idx_nodes_file_path',
     'idx_nodes_language',
     'idx_nodes_file_line',
     'idx_nodes_lower_name',
-    'idx_unresolved_from_node',
     'idx_unresolved_name',
     'idx_unresolved_file_path',
     'idx_unresolved_from_name',
-    'idx_unresolved_status',
+    'idx_unresolved_pending',
     'idx_unresolved_failed_tail',
     'idx_files_language',
     'idx_files_modified_at',
@@ -319,7 +317,6 @@ export class DatabaseConnection {
    * the recreate near-free.
    */
   private static readonly BULK_REF_INDEX_NAMES = [
-    'idx_unresolved_from_node',
     'idx_unresolved_name',
     'idx_unresolved_file_path',
     'idx_unresolved_from_name',
@@ -363,14 +360,13 @@ export class DatabaseConnection {
     'idx_edges_kind',
     'idx_edges_source_kind',
     'idx_edges_target_kind',
-    'idx_edges_provenance',
     'idx_edges_synthesis_site',
   ] as const;
 
   /**
    * Enter bulk-edge-load mode: drop the non-unique edge indexes so the mass
    * INSERT OR IGNORE stream pays one B-tree (the identity index) instead of
-   * five — measured 2.8s → 1.1s inserting a 224k-edge resolution set, with
+   * four — measured 2.8s → 1.1s inserting a 224k-edge resolution set, with
    * recreation costing ~0.3s. MUST be paired with endBulkEdgeLoad(); a crash
    * inside the window is healed on the next DatabaseConnection open (schema.sql
    * re-applies CREATE INDEX IF NOT EXISTS).
@@ -769,15 +765,17 @@ export class DatabaseConnection {
    * and SKIPS the checkpoint (the final close() checkpoints after the
    * CLI has already disarmed its watchdog).
    */
-  async runMaintenance(): Promise<void> {
+  async runMaintenance(options: { checkpoint?: boolean } = {}): Promise<void> {
     // In-memory / test databases: nothing worth a worker round-trip.
     if (!this.dbPath || this.dbPath === ':memory:') {
       try { this.db.exec('PRAGMA optimize'); } catch { /* ignore */ }
       try { this.db.exec('PRAGMA wal_checkpoint(PASSIVE)'); } catch { /* ignore */ }
       return;
     }
+    const pragmas = ['PRAGMA analysis_limit=1000', 'PRAGMA optimize'];
+    if (options.checkpoint !== false) pragmas.push('PRAGMA wal_checkpoint(PASSIVE)');
     await this.runPragmasOffThread(
-      ['PRAGMA analysis_limit=1000', 'PRAGMA optimize', 'PRAGMA wal_checkpoint(PASSIVE)'],
+      pragmas,
       // Worker threads unavailable — bounded in-line fallback, no checkpoint.
       ['PRAGMA analysis_limit=1000', 'PRAGMA optimize']
     );

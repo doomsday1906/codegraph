@@ -2005,8 +2005,8 @@ function groupNodeIdentities(
 }
 
 /**
- * Pair each node a file had before a re-index with the node that replaces it,
- * old id → new id. Ids embed the start line, so they can't be compared across
+ * Pair each node a file had before a re-index with the extracted node that
+ * replaces it, old id → extracted id. IDs embed the start line, so they can't be compared across
  * an edit. Each tier of {@link REINDEX_IDENTITY_TIERS} splits the groups the
  * one before left ambiguous, and a group down to one node on each side is a
  * pair. Nodes still identical after every tier (overloads in a language that
@@ -3526,7 +3526,7 @@ export class ExtractionOrchestrator {
         this.queries.deleteFileRecord(filePath);
         this.queries.reindexFileNodesInPlace(
           filePath, validNodes, incomingMoves, preservedEdgeIds, preservedUnresolvedRefIds, reindexedOutgoingEdges,
-          [...preservedReferenceMoves.values()]
+          [...preservedReferenceMoves.values()], replacementOf
         );
         this.queries.markReferencesPendingByRowIds([...failedRowsToRetryInPlace]);
         this.queries.storeFileBundle({

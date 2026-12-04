@@ -22,6 +22,7 @@ import { kindBonus, nameMatchBonus, scorePathRelevance } from '../search/query-u
 import { parseQuery, boundedEditDistance } from '../search/query-parser';
 import { isGeneratedFile } from '../extraction/generated-detection';
 import { splitIdentifierSegments } from '../search/identifier-segments';
+import { randomUUID } from 'node:crypto';
 
 /**
  * Files that should not be candidates for "dominant file" detection: test/spec
@@ -803,8 +804,14 @@ export class QueryBuilder {
     preservedEdgeIds: ReadonlySet<number> = new Set(),
     preservedUnresolvedRefIds: ReadonlySet<number> = new Set(),
     reindexedEdges: ReadonlyArray<{ edgeId: number; edge: Edge }> = [],
-    referenceMoves: ReadonlyArray<{ rowId: number; fromNodeId: string; line: number; column: number }> = []
+    referenceMoves: ReadonlyArray<{ rowId: number; fromNodeId: string; line: number; column: number }> = [],
+    idRemap: ReadonlyMap<string, string> = new Map()
   ): void {
+    // Node IDs include source lines. Updating them by delete+insert changes the
+    // table rowid and every secondary-index entry even when the declaration is
+    // the same. Defer foreign keys while the paired node IDs and their edge/ref
+    // endpoints move together below, then validate the complete graph at commit.
+    this.db.pragma('defer_foreign_keys = ON');
     const fileNodes = `SELECT id FROM nodes WHERE file_path = ?`;
     const edgePreserve = preservedEdgeIds.size > 0
       ? ' AND id NOT IN (SELECT CAST(value AS INTEGER) FROM json_each(?))'
@@ -828,17 +835,65 @@ export class QueryBuilder {
     }
     const latest = new Map<string, Node>();
     for (const node of nodes) latest.set(node.id, node); // INSERT OR REPLACE semantics: last one wins
+    const oldIdByNewId = new Map([...idRemap].map(([oldId, newId]) => [newId, oldId]));
+    const matchedOldIds = new Set<string>();
     const inserted: Node[] = [];
+    const renamed: Array<{ node: Node; old: NodeRow; temporaryId: string }> = [];
     const segmentRows: unknown[][] = [];
     const now = Date.now();
     for (const node of latest.values()) {
-      const old = existing.get(node.id);
+      const oldId = oldIdByNewId.get(node.id) ?? node.id;
+      const old = existing.get(oldId);
       if (!old) { inserted.push(node); continue; }
-      this.nodeCache.delete(node.id);
+      matchedOldIds.add(old.id);
+      this.nodeCache.delete(old.id);
       // A kept node still feeds the name vocabulary, as its re-insert did: an
       // index missing those rows heals on the next sync (INSERT OR IGNORE, so a
       // row already present costs no write).
       if (this.isSegmentableKind(node.kind)) this.collectNameSegmentRows(node.name, segmentRows);
+      if (old.id !== node.id) {
+        renamed.push({ node, old, temporaryId: `__codegraph_reindex__:${randomUUID()}` });
+      }
+    }
+
+    // Vacate removed IDs before assigning new IDs. This also makes the rare
+    // case where a moved declaration's new line reuses a removed declaration's
+    // old ID safe. Outgoing rows for this file were already captured/reconciled
+    // by the caller; cascaded edges from removed nodes are represented by the
+    // caller's incoming snapshot and are restored or re-resolved there.
+    const gone = [...existing.keys()].filter((id) => !matchedOldIds.has(id));
+    if (gone.length > 0) {
+      const deleteNode = this.db.prepare('DELETE FROM nodes WHERE id = ?');
+      for (const id of gone) deleteNode.run(id);
+    }
+
+    // Move changed IDs through unique temporary keys so swaps and collisions
+    // among paired declarations do not depend on iteration order. Keeping the
+    // table rowid lets its secondary indexes stay in place; nodes_au skips
+    // these ID-only changes because user text is unchanged.
+    const updateId = this.db.prepare('UPDATE nodes SET id = ? WHERE id = ?');
+    for (const entry of renamed) updateId.run(entry.temporaryId, entry.old.id);
+    for (const { node, old, temporaryId } of renamed) {
+      const values = nodeRowValues(node);
+      const changed: string[] = [];
+      const params: unknown[] = [];
+      for (let c = 1; c < NODE_COLUMNS.length - 1; c++) { // skip id and updated_at
+        const column = NODE_COLUMNS[c]!;
+        if ((old as unknown as Record<string, unknown>)[column] !== values[c]) {
+          changed.push(`${column} = ?`);
+          params.push(values[c]);
+        }
+      }
+      changed.unshift('id = ?');
+      params.unshift(node.id);
+      this.db.prepare(`UPDATE nodes SET ${changed.join(', ')}, updated_at = ? WHERE id = ?`)
+        .run(...params, node.updatedAt ?? now, temporaryId);
+      this.nodeCache.delete(node.id);
+    }
+    for (const node of latest.values()) {
+      const oldId = oldIdByNewId.get(node.id) ?? node.id;
+      const old = existing.get(oldId);
+      if (!old || old.id !== node.id) continue;
       const values = nodeRowValues(node);
       const changed: string[] = [];
       const params: unknown[] = [];
@@ -850,6 +905,7 @@ export class QueryBuilder {
         }
       }
       if (changed.length === 0) continue;
+      this.nodeCache.delete(node.id);
       this.db.prepare(`UPDATE nodes SET ${changed.join(', ')}, updated_at = ? WHERE id = ?`)
         .run(...params, node.updatedAt ?? now, node.id);
     }
@@ -895,12 +951,6 @@ export class QueryBuilder {
       }
     }
 
-    const gone = [...existing.keys()].filter((id) => !latest.has(id));
-    const deleteNode = this.db.prepare('DELETE FROM nodes WHERE id = ?');
-    for (const id of gone) {
-      this.nodeCache.delete(id);
-      deleteNode.run(id);
-    }
   }
 
   /** All outgoing edge rows for a file, including stable row ids for diffing. */

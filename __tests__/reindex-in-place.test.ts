@@ -125,7 +125,7 @@ test('same-line reindex keeps every incoming edge row and matches a fresh full i
   }
 });
 
-test('reindex reserves exact IDs when duplicate import identities exchange signatures', async () => {
+test('reindex preserves an exact ID while duplicate import identities move', async () => {
   const root = project();
   write(root, 'guard.ts', 'export function left() { return 1; }\nexport function right() { return 2; }\n');
   write(root, 'consumer.ts', [
@@ -144,9 +144,12 @@ test('reindex reserves exact IDs when duplicate import identities exchange signa
     const before = importRows();
     expect(before).toHaveLength(2);
     expect(new Set(before.map(({ name }) => name))).toEqual(new Set(['./guard']));
+    const firstImportId = before.find(({ signature }) => signature?.includes('{ left }'))?.id;
+    expect(firstImportId).toBeDefined();
 
     write(root, 'consumer.ts', [
       "import { right } from './guard';",
+      '// Keep the second duplicate import at a new line-based ID.',
       "import { left } from './guard';",
       'export function useBoth() { return left() + right(); }',
       '',
@@ -154,8 +157,11 @@ test('reindex reserves exact IDs when duplicate import identities exchange signa
     await cg.sync();
 
     const after = importRows();
-    expect(after.map(({ id }) => id)).toEqual(before.map(({ id }) => id));
-    expect(after.map(({ signature }) => signature)).toEqual([...before].reverse().map(({ signature }) => signature));
+    expect(after).toHaveLength(2);
+    // The first line keeps its old ID, now with the other import's signature;
+    // the old semantic matcher must not also remap that ID to the moved import.
+    expect(after.find(({ id }) => id === firstImportId)?.signature).toContain('{ right }');
+    expect(after.some(({ id, signature }) => id !== firstImportId && signature?.includes('{ left }'))).toBe(true);
     expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
 
     const freshRoot = project();

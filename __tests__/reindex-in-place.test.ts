@@ -201,30 +201,108 @@ async function remapFileNodeIds(
 ): Promise<void> {
   const current = cg.getNodesInFile('callee.py');
   const latest = current.map((node) => ({ ...node, id: remap.get(node.id) ?? node.id }));
-  const queries = (cg as unknown as { queries: { reindexFileNodesInPlace: (...args: unknown[]) => void } }).queries;
+  const queries = (cg as unknown as { queries: {
+    reindexFileNodesInPlace: (...args: unknown[]) => void;
+    getCrossFileIncomingEdgesWithTarget: (filePath: string) => Array<{ edgeId: number; target: string }>;
+    getOutgoingEdgeRowsByFile: (filePath: string) => Array<{ edgeId: number; edge: {
+      source: string; target: string; kind: string; metadata?: unknown;
+      line?: number; column?: number; provenance?: string;
+    } }>;
+    getFileUnresolvedReferences: (filePath: string) => Array<{
+      rowId?: number; fromNodeId: string; line: number; column: number;
+    }>;
+  } }).queries;
   const db = cg.db.getDb();
+  const incomingMoves = queries.getCrossFileIncomingEdgesWithTarget('callee.py').map((edge) => ({
+    edgeId: edge.edgeId,
+    from: edge.target,
+    target: remap.get(edge.target) ?? edge.target,
+  }));
+  const outgoing = queries.getOutgoingEdgeRowsByFile('callee.py');
+  const preservedEdgeIds = new Set(outgoing.map((edge) => edge.edgeId));
+  const reindexedEdges = outgoing.map(({ edgeId, edge }) => ({
+    edgeId,
+    edge: {
+      ...edge,
+      source: remap.get(edge.source) ?? edge.source,
+      target: remap.get(edge.target) ?? edge.target,
+    },
+  }));
+  const refs = queries.getFileUnresolvedReferences('callee.py');
+  const preservedRefIds = new Set(refs.flatMap((ref) => ref.rowId === undefined ? [] : [ref.rowId]));
+  const referenceMoves = refs.flatMap((ref) => ref.rowId === undefined ? [] : [{
+    rowId: ref.rowId,
+    fromNodeId: remap.get(ref.fromNodeId) ?? ref.fromNodeId,
+    line: ref.line,
+    column: ref.column,
+  }]);
   db.transaction(() => {
-    queries.reindexFileNodesInPlace('callee.py', latest, [], new Set(), new Set(), [], [], remap);
+    queries.reindexFileNodesInPlace(
+      'callee.py', latest, incomingMoves, preservedEdgeIds, preservedRefIds,
+      reindexedEdges, referenceMoves, remap,
+    );
   })();
+}
+
+function reindexableCallee(): string {
+  return initialCallee.replace('return value + 1', 'return value + missing_helper()');
+}
+
+function incomingSemantics(db: Db) {
+  return db.prepare(`SELECT e.id, e.source, e.target, e.kind, e.metadata, e.line, e.col, e.provenance
+    FROM edges e JOIN nodes t ON t.id = e.target
+    WHERE t.file_path = 'callee.py' AND e.source IN (SELECT id FROM nodes WHERE file_path <> 'callee.py')
+    ORDER BY e.id`).all();
+}
+
+function unresolvedSemantics(db: Db) {
+  return db.prepare(`SELECT id, from_node_id, reference_name, reference_kind, line, col,
+    candidates, file_path, language, status, name_tail
+    FROM unresolved_refs WHERE file_path = 'callee.py' ORDER BY id`).all();
+}
+
+function expectRemappedRows(
+  beforeIncoming: Array<{ id: number; target: string }>,
+  afterIncoming: Array<{ id: number; target: string }>,
+  beforeRefs: Array<{ id: number; from_node_id: string }>,
+  afterRefs: Array<{ id: number; from_node_id: string }>,
+  remap: Map<string, string>,
+) {
+  expect(afterIncoming).toEqual(beforeIncoming.map((edge) => ({
+    ...edge,
+    target: remap.get(edge.target) ?? edge.target,
+  })));
+  expect(afterRefs).toEqual(beforeRefs.map((ref) => ({
+    ...ref,
+    from_node_id: remap.get(ref.from_node_id) ?? ref.from_node_id,
+  })));
 }
 
 test('lineage ID moves drain a chain from the free destination backward', async () => {
   const root = project();
-  write(root, 'callee.py', initialCallee);
+  write(root, 'callee.py', reindexableCallee());
   write(root, 'caller.py', caller);
   const cg = await index(root);
   try {
-    const methods = cg.getNodesInFile('callee.py').filter((node) => node.kind === 'function');
+    const db = cg.db.getDb();
+    const methods = cg.getNodesInFile('callee.py').filter((node) => node.kind === 'function' && ['target', 'other_target'].includes(node.name));
     expect(methods).toHaveLength(2);
     const [first, second] = methods;
     const freeId = 'function:chain-destination';
-    await remapFileNodeIds(cg, new Map([[first!.id, second!.id], [second!.id, freeId]]));
+    const remap = new Map([[first!.id, second!.id], [second!.id, freeId]]);
+    const beforeIncoming = incomingSemantics(db) as Array<{ id: number; target: string }>;
+    const beforeRefs = unresolvedSemantics(db) as Array<{ id: number; from_node_id: string }>;
+    expect(beforeIncoming.length).toBeGreaterThan(0);
+    expect(beforeRefs.some((ref) => ref.from_node_id === first!.id)).toBe(true);
+    await remapFileNodeIds(cg, remap);
 
     const ids = new Set(cg.getNodesInFile('callee.py').map((node) => node.id));
     expect(ids).toContain(second!.id);
     expect(ids).toContain(freeId);
     expect(ids).not.toContain(first!.id);
-    expect(cg.db.getDb().prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+    expectRemappedRows(beforeIncoming, incomingSemantics(db) as Array<{ id: number; target: string }>,
+      beforeRefs, unresolvedSemantics(db) as Array<{ id: number; from_node_id: string }>, remap);
+    expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
   } finally {
     cg.close();
   }
@@ -232,20 +310,28 @@ test('lineage ID moves drain a chain from the free destination backward', async 
 
 test('lineage ID moves break a cycle with one temporary identity', async () => {
   const root = project();
-  write(root, 'callee.py', initialCallee);
+  write(root, 'callee.py', reindexableCallee());
   write(root, 'caller.py', caller);
   const cg = await index(root);
   try {
-    const methods = cg.getNodesInFile('callee.py').filter((node) => node.kind === 'function');
+    const db = cg.db.getDb();
+    const methods = cg.getNodesInFile('callee.py').filter((node) => node.kind === 'function' && ['target', 'other_target'].includes(node.name));
     expect(methods).toHaveLength(2);
     const [first, second] = methods;
-    await remapFileNodeIds(cg, new Map([[first!.id, second!.id], [second!.id, first!.id]]));
+    const remap = new Map([[first!.id, second!.id], [second!.id, first!.id]]);
+    const beforeIncoming = incomingSemantics(db) as Array<{ id: number; target: string }>;
+    const beforeRefs = unresolvedSemantics(db) as Array<{ id: number; from_node_id: string }>;
+    expect(beforeIncoming.length).toBeGreaterThan(0);
+    expect(beforeRefs.some((ref) => ref.from_node_id === first!.id)).toBe(true);
+    await remapFileNodeIds(cg, remap);
 
     const ids = new Set(cg.getNodesInFile('callee.py').map((node) => node.id));
     expect(ids).toContain(first!.id);
     expect(ids).toContain(second!.id);
     expect([...ids].some((id) => id.startsWith('__codegraph_reindex__:'))).toBe(false);
-    expect(cg.db.getDb().prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+    expectRemappedRows(beforeIncoming, incomingSemantics(db) as Array<{ id: number; target: string }>,
+      beforeRefs, unresolvedSemantics(db) as Array<{ id: number; from_node_id: string }>, remap);
+    expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
   } finally {
     cg.close();
   }

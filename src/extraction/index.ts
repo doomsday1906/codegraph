@@ -1935,6 +1935,20 @@ interface GitChanges {
   deleted: string[];   // D — files to remove from DB
 }
 
+interface GitIgnoreChanges {
+  workingTree: Set<string>;
+  committed: boolean;
+}
+
+interface GitIndexState {
+  head: string;
+  stamp: string;
+  dirty: string[] | null;
+  maxSourceFileSizeBytes: number;
+  sparse: string;
+  sourceScope: string | null;
+}
+
 /**
  * Use `git status` to detect changed files instead of scanning every file.
  * Returns null on failure so callers fall back to full scan.
@@ -1949,7 +1963,7 @@ interface GitChanges {
  * case this cannot see (the child status that would report the deletions is gone
  * with it); a full `codegraph index` reconciles that.
  */
-export function getGitChangedFiles(rootDir: string, sinceCommit?: string | null): GitChanges | null {
+export function getGitChangedFiles(rootDir: string, sinceCommit?: string | null, ignoreChanges?: GitIgnoreChanges): GitChanges | null {
   try {
     // `git status` only ever describes the WORKING TREE, so a change that has
     // been committed leaves no entry and never enters the candidate set — the
@@ -1969,7 +1983,7 @@ export function getGitChangedFiles(rootDir: string, sinceCommit?: string | null)
     // does, so callers take the full scan that indexed the project.
     const repoPrefix = gitRepoPrefix(rootDir);
     if (repoPrefix && isIgnoredByEnclosingRepo(rootDir)) return null;
-    collectGitStatus(rootDir, '', changes, isSource, loadIncludeIgnoredMatcher(rootDir), loadExcludeMatcher(rootDir), sinceCommit ?? undefined, repoPrefix);
+    collectGitStatus(rootDir, '', changes, isSource, loadIncludeIgnoredMatcher(rootDir), loadExcludeMatcher(rootDir), sinceCommit ?? undefined, repoPrefix, ignoreChanges);
     return changes;
   } catch {
     return null;
@@ -1992,6 +2006,23 @@ export const INDEXED_AT_COMMIT_KEY = 'indexed_at_commit';
  * before the stamp, which then reports no such change.
  */
 const INDEXED_SPARSE_CHECKOUT_KEY = 'indexed_sparse_checkout';
+
+const INDEXED_SOURCE_SCOPE_KEY = 'indexed_source_scope';
+
+/** Record rules that can change which paths exist in the index without changing source bytes. */
+function sourceScopeStamp(rootDir: string, ignoreChanges: GitIgnoreChanges): string {
+  const ignoreFiles = [...new Set(['.gitignore', ...ignoreChanges.workingTree])].sort();
+  const gitDir = resolveGitDir(rootDir);
+  const ignoreRules = (file: string): string => {
+    try { return readRegularFileSync(file, 'utf8'); }
+    catch { return ''; }
+  };
+  return hashContent(JSON.stringify([
+    loadExtensionOverrides(rootDir), loadIncludeIgnoredPatterns(rootDir), loadExcludePatterns(rootDir), loadIncludePatterns(rootDir),
+    ignoreFiles.map((file) => [file, ignoreRules(path.join(rootDir, file))]),
+    gitDir ? ignoreRules(path.join(gitDir, 'info', 'exclude')) : '',
+  ]));
+}
 
 /** HEAD's commit sha, or null in a non-git repo or one with no commits yet. */
 export function getGitHeadSha(rootDir: string): string | null {
@@ -2075,7 +2106,7 @@ export function canTrustGitFastPath(rootDir: string, sinceCommit?: string | null
  * '' for a repository root, which every embedded repo below is, and the
  * folder's path from the root (`app/`) for a project below it (#1636).
  */
-function collectGitStatus(repoDir: string, prefix: string, out: GitChanges, isSource: (filePath: string) => boolean, includeIgnored: Ignore | null = null, exclude: Ignore | null = null, sinceCommit?: string, repoPrefix = ''): void {
+function collectGitStatus(repoDir: string, prefix: string, out: GitChanges, isSource: (filePath: string) => boolean, includeIgnored: Ignore | null = null, exclude: Ignore | null = null, sinceCommit?: string, repoPrefix = '', ignoreChanges?: GitIgnoreChanges): void {
   const output = execFileSync(
     'git',
     // `-uall` lists individual untracked files instead of collapsing an
@@ -2108,8 +2139,12 @@ function collectGitStatus(repoDir: string, prefix: string, out: GitChanges, isSo
 
   // One classifier for both candidate sources below, so a committed change is
   // filtered by exactly the rules a working-tree change is (#766, #999, #1829).
-  const classify = (statusCode: string, rel: string): void => {
+  const classify = (statusCode: string, rel: string, committed = false): void => {
     const filePath = normalizePath(prefix + rel);
+    if (ignoreChanges && (rel === '.gitignore' || rel.endsWith('/.gitignore'))) {
+      if (committed) ignoreChanges.committed = true;
+      else ignoreChanges.workingTree.add(filePath);
+    }
     if (!isSource(filePath)) return;
 
     if (statusCode.includes('D')) {
@@ -2170,7 +2205,7 @@ function collectGitStatus(repoDir: string, prefix: string, out: GitChanges, isSo
   if (sinceCommit) {
     const fields = gitCommittedChangesSince(repoDir, sinceCommit);
     for (let i = 0; i + 1 < fields.length; i += 2) {
-      classify(`${fields[i]!.charAt(0)} `, normalizePath(fields[i + 1]!));
+      classify(`${fields[i]!.charAt(0)} `, normalizePath(fields[i + 1]!), true);
     }
   }
 
@@ -2180,11 +2215,11 @@ function collectGitStatus(repoDir: string, prefix: string, out: GitChanges, isSo
   // and they are left alone (#970, #976), mirroring the full-index scan.
   for (const rel of untrackedDirs) {
     for (const repoRel of findNestedGitRepos(path.join(repoDir, rel), rel)) {
-      collectGitStatus(path.join(repoDir, repoRel), prefix + repoRel, out, isSource, includeIgnored, exclude);
+      collectGitStatus(path.join(repoDir, repoRel), prefix + repoRel, out, isSource, includeIgnored, exclude, undefined, '', ignoreChanges);
     }
   }
   for (const rel of findIgnoredEmbeddedRepos(repoDir, includeIgnored, prefix)) {
-    collectGitStatus(path.join(repoDir, rel), prefix + rel, out, isSource, includeIgnored, exclude);
+    collectGitStatus(path.join(repoDir, rel), prefix + rel, out, isSource, includeIgnored, exclude, undefined, '', ignoreChanges);
   }
 }
 
@@ -4977,8 +5012,9 @@ export class ExtractionOrchestrator {
     const stamp = this.queries.getMetadata(INDEXED_AT_COMMIT_KEY) ?? null;
     const dirty = this.indexedDirtyPaths(stamp);
     if (dirty === null || !canTrustGitFastPath(this.rootDir, stamp)) return null;
-    const changes = getGitChangedFiles(this.rootDir, stamp ?? undefined);
-    if (!changes) return null;
+    const ignoreChanges: GitIgnoreChanges = { workingTree: new Set(), committed: false };
+    const changes = getGitChangedFiles(this.rootDir, stamp ?? undefined, ignoreChanges);
+    if (!changes || !this.canReuseSourceScope(ignoreChanges)) return null;
     // Git status cannot report a recursively removed embedded repository: its
     // child .git metadata disappeared with the directory, and the parent repo
     // may have ignored the whole subtree. Preserve full-sync deletion semantics
@@ -4996,6 +5032,11 @@ export class ExtractionOrchestrator {
     return [...new Set([
       ...dirty, ...changes.added, ...changes.modified, ...changes.deleted, ...missing, ...this.includedFileChanges(),
     ])];
+  }
+
+  private canReuseSourceScope(ignoreChanges: GitIgnoreChanges): boolean {
+    return !ignoreChanges.committed &&
+      this.queries.getMetadata(INDEXED_SOURCE_SCOPE_KEY) === sourceScopeStamp(this.rootDir, ignoreChanges);
   }
 
   /** What the last full scan's git listings said about the package manifests, once (see manifestEvidence). */
@@ -5025,11 +5066,12 @@ export class ExtractionOrchestrator {
   }
 
   /** Capture before file reads. In-flight/failed full writes must not claim freshness. */
-  beginGitIndexState(full: boolean): { head: string; stamp: string; dirty: string[] | null; maxSourceFileSizeBytes: number; sparse: string } {
+  beginGitIndexState(full: boolean): GitIndexState {
     const head = getGitHeadSha(this.rootDir) ?? '';
     const stamp = this.queries.getMetadata(INDEXED_AT_COMMIT_KEY) ?? '';
     const prior = this.indexedDirtyPaths(stamp);
-    const status = getGitChangedFiles(this.rootDir);
+    const ignoreChanges: GitIgnoreChanges | undefined = full ? { workingTree: new Set(), committed: false } : undefined;
+    const status = getGitChangedFiles(this.rootDir, undefined, ignoreChanges);
     const dirty = status ? [...new Set([
       ...(full ? [] : prior ?? []), ...status.added, ...status.modified, ...status.deleted,
     ])] : null;
@@ -5041,15 +5083,20 @@ export class ExtractionOrchestrator {
       // first write, so a crash cannot forget an indexed uncommitted edit.
       this.queries.setMetadata('indexed_dirty_paths', JSON.stringify({ commit: stamp, paths: dirty }));
     }
-    return { head, stamp, dirty, maxSourceFileSizeBytes: this.maxSourceFileSizeBytes, sparse: sparseCheckoutStamp(this.rootDir) };
+    return { head, stamp, dirty, maxSourceFileSizeBytes: this.maxSourceFileSizeBytes,
+      sparse: sparseCheckoutStamp(this.rootDir),
+      sourceScope: status && ignoreChanges ? sourceScopeStamp(this.rootDir, ignoreChanges) : null };
   }
 
-  finishGitIndexState(snapshot: { head: string; stamp: string; dirty: string[] | null; maxSourceFileSizeBytes: number; sparse: string }, full: boolean, retries: string[] = [], completeGitSync = false): void {
+  finishGitIndexState(snapshot: GitIndexState, full: boolean, retries: string[] = [], completeGitSync = false): void {
     if (full && snapshot.maxSourceFileSizeBytes === this.maxSourceFileSizeBytes) {
       this.queries.setMetadata('max_source_file_size_bytes', String(snapshot.maxSourceFileSizeBytes));
     }
     const after = getGitChangedFiles(this.rootDir);
     if (!snapshot.dirty || !after) return;
+    if (full && snapshot.sourceScope !== null && this.queries.getMetadata(INDEXED_SOURCE_SCOPE_KEY) !== snapshot.sourceScope) {
+      this.queries.setMetadata(INDEXED_SOURCE_SCOPE_KEY, snapshot.sourceScope);
+    }
     const commit = full || completeGitSync ? snapshot.head : snapshot.stamp;
     const paths = [...new Set([...snapshot.dirty, ...after.added, ...after.modified, ...after.deleted, ...retries])].sort();
     // The embedded commit makes a torn pair fail closed: readers reject a dirty
@@ -5123,11 +5170,12 @@ export class ExtractionOrchestrator {
     try { sinceCommit = this.queries.getMetadata(INDEXED_AT_COMMIT_KEY) ?? null; } catch { /* advisory */ }
     const dirtyPaths = this.indexedDirtyPaths(sinceCommit);
     const sizeLimitUnchanged = !this.sourceSizeLimitChanged();
+    const ignoreChanges: GitIgnoreChanges = { workingTree: new Set(), committed: false };
     const gitChanges = sizeLimitUnchanged && dirtyPaths !== null && canTrustGitFastPath(this.rootDir, sinceCommit)
-      ? getGitChangedFiles(this.rootDir, sinceCommit)
+      ? getGitChangedFiles(this.rootDir, sinceCommit, ignoreChanges)
       : null;
 
-    if (gitChanges) {
+    if (gitChanges && this.canReuseSourceScope(ignoreChanges)) {
       // === Git fast path ===
       const added: string[] = [];
       const modified: string[] = [];

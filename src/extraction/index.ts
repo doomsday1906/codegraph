@@ -5065,6 +5065,11 @@ export class ExtractionOrchestrator {
     return stamp;
   }
 
+  /** Unchanged index state does not need a metadata transaction or a WAL frame. */
+  private updateIndexMetadata(key: string, value: string): void {
+    if (this.queries.getMetadata(key) !== value) this.queries.setMetadata(key, value);
+  }
+
   /** Capture before file reads. In-flight/failed full writes must not claim freshness. */
   beginGitIndexState(full: boolean): GitIndexState {
     const head = getGitHeadSha(this.rootDir) ?? '';
@@ -5074,14 +5079,14 @@ export class ExtractionOrchestrator {
     const status = getGitChangedFiles(this.rootDir, undefined, ignoreChanges);
     const dirty = status ? [...new Set([
       ...(full ? [] : prior ?? []), ...status.added, ...status.modified, ...status.deleted,
-    ])] : null;
+    ])].sort() : null;
     if (full || prior === null || dirty === null) {
-      this.queries.setMetadata(INDEXED_AT_COMMIT_KEY, '');
-      this.queries.setMetadata('indexed_dirty_paths', '');
+      this.updateIndexMetadata(INDEXED_AT_COMMIT_KEY, '');
+      this.updateIndexMetadata('indexed_dirty_paths', '');
     } else {
       // Scoped writes leave the commit alone and retain dirty paths before the
       // first write, so a crash cannot forget an indexed uncommitted edit.
-      this.queries.setMetadata('indexed_dirty_paths', JSON.stringify({ commit: stamp, paths: dirty }));
+      this.updateIndexMetadata('indexed_dirty_paths', JSON.stringify({ commit: stamp, paths: dirty }));
     }
     return { head, stamp, dirty, maxSourceFileSizeBytes: this.maxSourceFileSizeBytes,
       sparse: sparseCheckoutStamp(this.rootDir),
@@ -5090,21 +5095,21 @@ export class ExtractionOrchestrator {
 
   finishGitIndexState(snapshot: GitIndexState, full: boolean, retries: string[] = [], completeGitSync = false): void {
     if (full && snapshot.maxSourceFileSizeBytes === this.maxSourceFileSizeBytes) {
-      this.queries.setMetadata('max_source_file_size_bytes', String(snapshot.maxSourceFileSizeBytes));
+      this.updateIndexMetadata('max_source_file_size_bytes', String(snapshot.maxSourceFileSizeBytes));
     }
     const after = getGitChangedFiles(this.rootDir);
     if (!snapshot.dirty || !after) return;
-    if (full && snapshot.sourceScope !== null && this.queries.getMetadata(INDEXED_SOURCE_SCOPE_KEY) !== snapshot.sourceScope) {
-      this.queries.setMetadata(INDEXED_SOURCE_SCOPE_KEY, snapshot.sourceScope);
+    if (full && snapshot.sourceScope !== null) {
+      this.updateIndexMetadata(INDEXED_SOURCE_SCOPE_KEY, snapshot.sourceScope);
     }
     const commit = full || completeGitSync ? snapshot.head : snapshot.stamp;
     const paths = [...new Set([...snapshot.dirty, ...after.added, ...after.modified, ...after.deleted, ...retries])].sort();
     // The embedded commit makes a torn pair fail closed: readers reject a dirty
     // set that doesn't match the separately stored commit. Write the set first.
-    this.queries.setMetadata('indexed_dirty_paths', JSON.stringify({ commit, paths }));
+    this.updateIndexMetadata('indexed_dirty_paths', JSON.stringify({ commit, paths }));
     if (full || completeGitSync) {
-      this.queries.setMetadata(INDEXED_AT_COMMIT_KEY, commit);
-      this.queries.setMetadata(INDEXED_SPARSE_CHECKOUT_KEY, snapshot.sparse);
+      this.updateIndexMetadata(INDEXED_AT_COMMIT_KEY, commit);
+      this.updateIndexMetadata(INDEXED_SPARSE_CHECKOUT_KEY, snapshot.sparse);
     }
   }
 

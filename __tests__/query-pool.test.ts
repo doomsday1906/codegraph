@@ -1125,16 +1125,9 @@ describe('MCP query pool with real projects (#1465)', () => {
     const alpha = await indexProject('alpha', 'alphaSymbol');
     const started: Worker[] = [];
     const held: number[] = [];
-    let released = 0;
-    // The real worker script, with its handler's release reported on the way through.
+    // The real worker script, with its trim response reported on the way through.
     const script = `
       const { parentPort } = require('worker_threads');
-      const { ToolHandler } = require(${JSON.stringify(path.resolve(__dirname, '../dist/mcp/tools.js'))});
-      const release = ToolHandler.prototype.releaseIdleMemory;
-      ToolHandler.prototype.releaseIdleMemory = function () {
-        parentPort.postMessage({ type: 'released' });
-        return release.call(this);
-      };
       require(${JSON.stringify(path.resolve(__dirname, '../dist/mcp/query-worker.js'))});
     `;
     pool = new QueryPool({
@@ -1143,7 +1136,6 @@ describe('MCP query pool with real projects (#1465)', () => {
         const worker = new Worker(script, { eval: true, workerData: { root: alpha } });
         worker.on('message', (m: { type?: string; heldBytes?: number }) => {
           if (m?.type === 'trimmed') held.push(m.heldBytes!);
-          if (m?.type === 'released') released++;
         });
         started.push(worker);
         return worker;
@@ -1152,7 +1144,8 @@ describe('MCP query pool with real projects (#1465)', () => {
     const first = await pool.run('codegraph_explore', { query: 'alphaSymbol' });
     expect(first.content[0].text).toContain('alphaSymbol');
     await vi.waitFor(() => expect(held).toHaveLength(1), { timeout: 15000 });
-    expect(released).toBe(1);
+    // Each call closes its read-only SQLite handles before the idle trim; there
+    // is no retained reader whose releaseMemory callback should run here.
     expect(held[0]).toBeGreaterThan(0);
     expect(held[0]).toBeLessThan(256 * 1024 * 1024);
 

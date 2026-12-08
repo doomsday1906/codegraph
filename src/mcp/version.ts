@@ -73,11 +73,11 @@ export function installedRuntimeIdentity(): string | null {
 
 /**
  * Whether `version` is a CodeGraph release older than `than` — the test a
- * launcher applies before it replaces a running daemon (#2335). Only plain
- * `MAJOR.MINOR.PATCH` releases compare: a prerelease, a build suffix or the
- * "0.0.0-unknown" sentinel is never older. A daemon is replaced only by a
- * strictly newer release, so two installed versions can never take turns
- * stopping each other's daemon.
+ * launcher applies before it replaces a running daemon (#2335). Compare the
+ * numeric release for plain versions and exact maintained identities. The
+ * maintained revision still distinguishes builds for IPC, but it gives
+ * neither build precedence within one release. Prereleases, unknown build
+ * suffixes and the "0.0.0-unknown" sentinel do not compare.
  */
 export function isOlderRelease(version: string, than: string): boolean {
   const a = parseRelease(version);
@@ -89,6 +89,6 @@ export function isOlderRelease(version: string, than: string): boolean {
 }
 
 function parseRelease(version: string): [number, number, number] | null {
-  const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(version);
+  const m = /^(\d+)\.(\d+)\.(\d+)(?:\+aw\.[a-f0-9]{40})?$/.exec(version);
   return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
 }

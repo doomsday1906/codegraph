@@ -244,7 +244,7 @@ export class QueryPool {
   private idleShrinkTimer?: NodeJS.Timeout;
   // Retired idle workers asked to exit: the timer that terminates one that
   // hasn't by retireTimeoutMs, and what destroy() waits on.
-  private retiring = new Map<PoolWorker, { cap: NodeJS.Timeout; gone: Promise<void>; settle: () => void }>();
+  private retiring = new Map<PoolWorker, { cap?: NodeJS.Timeout; gone: Promise<void>; settle: () => void }>();
   // Set by a served call and cleared by a shrink, so a worker that has answered
   // nothing since is left alone rather than trimmed again for its own sake.
   private servedSinceShrink = false;
@@ -417,18 +417,22 @@ export class QueryPool {
   }
 
   /**
-   * Ask an idle worker to exit by itself: it closes its connections and
+   * By default, ask an idle worker to exit by itself: it closes its connections and
    * collects garbage first, so no marking is in flight when its thread ends
    * (see worker-teardown.ts). One that hasn't exited by `retireTimeoutMs` is
    * terminated.
    */
-  private retire(w: PoolWorker): void {
+  private retire(w: PoolWorker, graceful = true): void {
     const terminate = (): void => { void this.terminateStarted(w).then(() => this.retired(w)); };
-    const cap = setTimeout(terminate, this.retireTimeoutMs);
-    cap.unref?.();
+    const cap = graceful ? setTimeout(terminate, this.retireTimeoutMs) : undefined;
+    cap?.unref?.();
     let settle!: () => void;
     const gone = new Promise<void>((resolve) => { settle = resolve; });
     this.retiring.set(w, { cap, gone, settle });
+    if (!graceful) {
+      terminate();
+      return;
+    }
     try {
       w.postMessage({ type: 'close' });
     } catch {
@@ -460,7 +464,9 @@ export class QueryPool {
       this.idle = this.idle.filter(x => x !== w);
       this.workers.delete(w); // Intentional termination must not trigger crash recovery.
       if (this.workers.size === 0) this.everReady = false;
-      this.retire(w);
+      // On POSIX the original idle timer can release the worker immediately.
+      // Windows needs the worker to collect before exit to avoid V8 races.
+      this.retire(w, process.platform === 'win32');
     }, ms);
     timer.unref?.();
     this.idleTimers.set(w, timer);

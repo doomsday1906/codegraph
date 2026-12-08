@@ -78,6 +78,9 @@ if (parentPort) {
       process.exit(0);
     }
     if (msg?.type === 'trim') {
+      // SQLite mappings were already closed when the call finished. Give
+      // back the JS heap left by the burst while keeping this worker warm.
+      collectBeforeExit();
       // This thread's own heap and buffers: `rss` is the whole process's.
       const { heapUsed, external } = process.memoryUsage();
       port.postMessage({ type: 'trimmed', heldBytes: heapUsed + external });

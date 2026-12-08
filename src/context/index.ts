@@ -25,8 +25,36 @@ import { GraphTraverser } from '../graph';
 import { formatContextAsMarkdown, formatContextAsJson } from './formatter';
 import { logDebug } from '../errors';
 import { validatePathWithinRoot, isConfigLeafNode } from '../utils';
-import { isTestFile, extractSearchTerms, scorePathRelevance, getStemVariants, isDistinctiveIdentifier } from '../search/query-utils';
+import {
+  isTestFile, extractSearchTerms, scorePathRelevance, getStemVariants, isDistinctiveIdentifier,
+  blankNonAsciiWords, splitAtCjkSwitches, meetsQueryWordFloor,
+} from '../search/query-utils';
 import { LOW_CONFIDENCE_MARKER } from './markers';
+import { findNamedCopybooks, isCopybookInclude } from '../graph/cobol-copybooks';
+import { describeSynthesizedHop } from '../graph/synthesized-hop';
+import { listedMemberOwnerId } from '../search/object-member-names';
+
+/**
+ * Most top-level declarations of one copybook that become entry points — its
+ * record layouts, or the first paragraphs of a procedure copybook. The rest of
+ * the copybook is one hop away (explore pins the whole file).
+ */
+const MAX_COPYBOOK_DECLARATION_ENTRIES = 3;
+
+/**
+ * The most symbol names, and search terms, of one query that
+ * `findRelevantContext` searches the index for. A question or a bag of symbol
+ * names stays well below both: a name like `RefreshTokenService` is one
+ * symbol but several terms (`refreshtokenservice`, `refresh`, `token`,
+ * `service`, stems). A pasted log, document or source file runs to hundreds
+ * of words, and every word costs several searches of the index, so such a
+ * query took minutes on a large project and the prompt hook gave up on it
+ * (#2620). Both lists put code-shaped words (camelCase, snake_case, dotted
+ * names) first and keep the order they appear in, so a long query is searched
+ * by its identifiers and its opening words.
+ */
+export const MAX_QUERY_SYMBOLS = 64;
+export const MAX_QUERY_TERMS = 128;
 
 /**
  * Extract likely symbol names from a natural language query
@@ -37,17 +65,21 @@ import { LOW_CONFIDENCE_MARKER } from './markers';
  * - SCREAMING_SNAKE: MAX_RETRIES
  * - dot.notation: app.isPackaged (extracts both sides)
  * - Single words that look like identifiers (no spaces, not common English words)
+ * - Names in other scripts, whole: 로그인, 寻路服务, état (#516, #1262)
  *
  * @param query - Natural language query
  * @returns Array of potential symbol names
  */
-function extractSymbolsFromQuery(query: string): string[] {
+export function extractSymbolsFromQuery(query: string): string[] {
   const symbols = new Set<string>();
+  // The ASCII patterns below would read `état` as `tat`; they see such words
+  // blanked out, and the Unicode pass at the end takes them whole.
+  const asciiView = blankNonAsciiWords(query);
 
   // Extract CamelCase identifiers (2+ chars, starts with letter)
   const camelCasePattern = /\b([A-Z][a-z]+(?:[A-Z][a-z]*)*|[a-z]+(?:[A-Z][a-z]*)+)\b/g;
   let match;
-  while ((match = camelCasePattern.exec(query)) !== null) {
+  while ((match = camelCasePattern.exec(asciiView)) !== null) {
     if (match[1] && match[1].length >= 2) {
       symbols.add(match[1]);
     }
@@ -55,7 +87,7 @@ function extractSymbolsFromQuery(query: string): string[] {
 
   // Extract snake_case identifiers
   const snakeCasePattern = /\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b/gi;
-  while ((match = snakeCasePattern.exec(query)) !== null) {
+  while ((match = snakeCasePattern.exec(asciiView)) !== null) {
     if (match[1] && match[1].length >= 3) {
       symbols.add(match[1]);
     }
@@ -63,7 +95,7 @@ function extractSymbolsFromQuery(query: string): string[] {
 
   // Extract SCREAMING_SNAKE_CASE
   const screamingPattern = /\b([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)\b/g;
-  while ((match = screamingPattern.exec(query)) !== null) {
+  while ((match = screamingPattern.exec(asciiView)) !== null) {
     if (match[1]) {
       symbols.add(match[1]);
     }
@@ -71,7 +103,7 @@ function extractSymbolsFromQuery(query: string): string[] {
 
   // Extract ALL_CAPS acronyms (2+ chars, e.g., REST, HTTP, LRU, API)
   const acronymPattern = /\b([A-Z]{2,})\b/g;
-  while ((match = acronymPattern.exec(query)) !== null) {
+  while ((match = acronymPattern.exec(asciiView)) !== null) {
     if (match[1]) {
       symbols.add(match[1]);
     }
@@ -79,7 +111,7 @@ function extractSymbolsFromQuery(query: string): string[] {
 
   // Extract dot.notation and split into parts (e.g., "app.isPackaged" -> ["app", "isPackaged"])
   const dotPattern = /\b([a-zA-Z][a-zA-Z0-9]*(?:\.[a-zA-Z][a-zA-Z0-9]*)+)\b/g;
-  while ((match = dotPattern.exec(query)) !== null) {
+  while ((match = dotPattern.exec(asciiView)) !== null) {
     if (match[1]) {
       // Add both the full path and individual parts
       symbols.add(match[1]);
@@ -95,9 +127,23 @@ function extractSymbolsFromQuery(query: string): string[] {
   // Extract plain lowercase identifiers (3+ chars, not already matched)
   // Catches symbol names like "undo", "redo", "history", "render", "parse"
   const lowercasePattern = /\b([a-z][a-z0-9]{2,})\b/g;
-  while ((match = lowercasePattern.exec(query)) !== null) {
+  while ((match = lowercasePattern.exec(asciiView)) !== null) {
     if (match[1]) {
       symbols.add(match[1]);
+    }
+  }
+
+  // Names with a letter outside ASCII, whole runs only (#2005 keeps partial
+  // Chinese words out of search): `로그인`, `寻路服务`, `état`. A name that
+  // switches between Han, kana or Hangul and another script, or joins words
+  // with `_`, is tried as written (`get用户信息`) and by its words, so
+  // `NavMeshAgent类型` also names `类型`; its ASCII side is the patterns' above.
+  for (const run of query.match(/[\p{L}\p{N}\p{M}_$]+/gu) ?? []) {
+    if (!/[^\x00-\x7F]/.test(run)) continue;
+    const words = run.split(/[_$]+/).flatMap(splitAtCjkSwitches);
+    if (words.length > 1 && meetsQueryWordFloor(run)) symbols.add(run);
+    for (const word of words) {
+      if (/[^\x00-\x7F]/.test(word) && meetsQueryWordFloor(word)) symbols.add(word);
     }
   }
 
@@ -162,6 +208,41 @@ const HIGH_VALUE_NODE_KINDS: NodeKind[] = [
 ];
 
 /**
+ * The kinds that are members of a declaration, not declarations: what the
+ * default search leaves out, and what it falls back to when a query matches
+ * nothing else (#3408).
+ */
+const MEMBER_NODE_KINDS: NodeKind[] = ['property', 'field', 'enum_member'];
+/** Members a member can be held by before its declaration: an object literal nests no deeper (extraction's own bound, and one more for the declaration). */
+const MEMBER_OWNER_MAX_LEVELS = 33;
+/**
+ * Whether a query's token is written as only a name is: a small letter then a
+ * capital (`maxRetries`), an underscore between letters or digits
+ * (`max_retries`, `BATCH_SIZES`), or a letter beside a digit (`prop66`,
+ * `sha256`). `ERROR`, `Shape`, `timeout` and `404` are words.
+ */
+function isWrittenAsAName(token: string): boolean {
+  return /[a-z][A-Z]/.test(token) || /[A-Za-z0-9]_[A-Za-z0-9]/.test(token) || /[A-Za-z][0-9]|[0-9][A-Za-z]/.test(token);
+}
+
+/** Names of a query looked up as members beside what it matched: the names of a question, not of a pasted log. */
+const MEMBER_NAMES_PER_QUERY = 8;
+
+/**
+ * The names a query writes, the first few: its own tokens that read as names,
+ * with the symbols already read out of it (which miss a name with a digit in
+ * it, and hold the names an anchored caller resolved).
+ */
+function namesWritten(query: string, symbols: readonly string[]): string[] {
+  const tokens = query.split(/[^A-Za-z0-9_$]+/).filter((token) => token.length > 0);
+  return [...new Set([...symbols, ...tokens])].filter(isWrittenAsAName).slice(0, MEMBER_NAMES_PER_QUERY);
+}
+/** Words of a query looked up in the lists of object literals when nothing else matched: a question's, not a pasted log's. */
+const MEMBER_TERMS_PER_QUERY = 16;
+/** Words of a query whose pairs are looked for in the names object literals list: fifteen pairs in one read of the text index. */
+const MEMBER_WORDS_PER_QUERY = 6;
+
+/**
  * Default options for finding relevant context
  */
 const DEFAULT_FIND_OPTIONS: Required<FindRelevantContextOptions> = {
@@ -172,6 +253,8 @@ const DEFAULT_FIND_OPTIONS: Required<FindRelevantContextOptions> = {
   edgeKinds: [],
   nodeKinds: HIGH_VALUE_NODE_KINDS, // Filter out imports/exports by default
   seedNames: [],         // Segment-vocab supplement — filled by the facade
+  exactNamesOnly: false, // Set by a caller whose query is anchored on defined names
+  exactNames: [],        // The names such a caller resolved, matched beside the query's own
 };
 
 // Re-export the low-confidence sentinel (defined in a dependency-free leaf so
@@ -211,9 +294,14 @@ export class ContextBuilder {
    * and its non-production budget cap are deliberately NOT joined: those REMOVE
    * content, and `deprioritize` is a ranking lever by definition — `exclude` is
    * the lever for taking things out of reach.
+   *
+   * Returned as a predicate with the patterns read once, for the candidate
+   * loops of one search: asking the live matcher per candidate re-checked
+   * `codegraph.json` hundreds of thousands of times on a long query (#2620).
    */
-  private isDeprioritized(filePath: string): boolean {
-    return this.queries.getDeprioritizedPathMatcher()?.(filePath) ?? false;
+  private deprioritizedPaths(): (filePath: string) => boolean {
+    const matcher = this.queries.getDeprioritizedPathSnapshot?.() ?? this.queries.getDeprioritizedPathMatcher?.();
+    return (filePath) => matcher?.(filePath) ?? false;
   }
 
   /**
@@ -395,31 +483,17 @@ export class ContextBuilder {
     const name = (id: string): string => subgraph.nodes.get(id)?.name ?? id;
 
     // Synthesized (dynamic-dispatch) hops are real `calls` edges but invisible to
-    // static parsing — mark them inline so the agent sees WHERE the callback was
-    // wired up (`registered @file:line`) instead of grepping for it. Keyed by
-    // "source>target".
+    // static parsing — mark them inline so the agent sees WHAT bridged the hop
+    // and WHERE it was wired up (`@file:line`) instead of grepping for it. The
+    // wording is `graph/synthesized-hop.ts`'s, the same explore's Flow uses, plus
+    // the detail this roomier line has space for. Keyed by "source>target".
     const synthByPair = new Map<string, string>();
     for (const e of subgraph.edges) {
-      if (e.kind !== 'calls' || e.provenance !== 'heuristic') continue;
-      const m = e.metadata as Record<string, unknown> | undefined;
-      if (!m?.synthesizedBy) continue;
-      const at = typeof m.registeredAt === 'string' ? ` @${m.registeredAt}` : '';
-      const label = m.synthesizedBy === 'callback'
-        ? `callback via ${m.via ? `\`${String(m.via)}\`` : 'registrar'}${at}`
-        : m.synthesizedBy === 'react-render'
-        ? `React re-render via setState${at}`
-        : m.synthesizedBy === 'jsx-render'
-        ? `renders <${String(m.via || 'child')}>`
-        : m.synthesizedBy === 'vue-handler'
-        ? `Vue @${String(m.event || 'event')} handler`
-        : m.synthesizedBy === 'http-client'
-        ? `HTTP ${String(m.method || 'GET')} ${String(m.href || '')} — the client's call onto its own route${at}`
-        : m.synthesizedBy === 'queue-job'
-        ? `queue job ${m.event ? `\`${String(m.event)}\`` : ''}${m.queue ? ` on \`${String(m.queue)}\`` : ''}${at}`
-        : m.synthesizedBy === 'event-bus' && m.channel === 'socket'
-        ? `socket message ${m.event ? `\`${String(m.event)}\`` : ''}${m.tier === 'client→server' ? ' → server' : m.tier === 'server→client' ? ' → client' : ''}${at}`
-        : `event ${m.event ? `\`${String(m.event)}\`` : ''}${at}`;
-      synthByPair.set(`${e.source}>${e.target}`, label);
+      if (e.kind !== 'calls') continue;
+      const hop = describeSynthesizedHop(e);
+      if (!hop) continue;
+      const at = hop.registeredAt ? ` @${hop.registeredAt}` : '';
+      synthByPair.set(`${e.source}>${e.target}`, `${hop.summary}${hop.detail}${at}`);
     }
     const renderChain = (c: string[]): string => {
       let s = name(c[0]!);
@@ -439,10 +513,111 @@ export class ContextBuilder {
       ...kept.map((c) => `- ${renderChain(c)}`),
       '',
       hasSynth
-        ? '_Hops marked `[callback/event …]` are dynamic dispatch bridged by codegraph (with the registration site); the rest are direct calls. codegraph_node any symbol for its body._'
+        ? '_Hops marked `[…]` are dynamic dispatch bridged by codegraph (with the registration site); the rest are direct calls. codegraph_node any symbol for its body._'
         : '_codegraph_node any symbol above for its source + its own callers/callees._',
     ];
     return '\n' + lines.join('\n') + '\n';
+  }
+
+  /**
+   * The members any word of `query` finds, by name or by a word of the comment
+   * above one: member nodes, and the members an object literal lists by name
+   * (QueryBuilder.findObjectMembers). For a query that matched nothing else.
+   */
+  private findMembers(query: string, symbols: string[], opts: Required<FindRelevantContextOptions>, isTestQuery: boolean): SearchResult[] {
+    const members = new Map<string, SearchResult>();
+    const add = (r: SearchResult): void => {
+      if (isTestFile(r.node.filePath) && !isTestQuery) return;
+      const seen = members.get(r.node.id);
+      if (seen) seen.score += r.score;
+      else members.set(r.node.id, { ...r });
+    };
+    // The lists of object literals are read for a question's words, the first
+    // of them, and for no more text than one word may read: a pasted log is a
+    // hundred words, and each could find a list of a hundred thousand names.
+    const budget = { chars: QueryBuilder.OBJECT_MEMBER_SCAN_CHARS };
+    const terms = extractSearchTerms(query).slice(0, MAX_QUERY_TERMS);
+    terms.forEach((term, index) => {
+      const needle = term.toLowerCase();
+      // From the text index alone. This runs when nothing else matched, which
+      // for a pasted log is every word of it: the scans a search falls back
+      // to read every name, and a project has as many members as anything.
+      const found = this.queries.searchNodes(term, { kinds: MEMBER_NODE_KINDS, limit: opts.searchLimit * 2, indexedTextOnly: true });
+      for (const r of found) {
+        if (r.score < opts.minScore) continue;
+        // The word itself, in the member's name or its comment.
+        if (!r.node.name.toLowerCase().includes(needle) && !r.node.docstring?.toLowerCase().includes(needle)) continue;
+        add(r);
+      }
+      if (index >= MEMBER_TERMS_PER_QUERY) return;
+      for (const r of this.queries.findObjectMembers(term, { limit: opts.searchLimit * 2, budget })) add(r);
+    });
+    // A name as the query writes it is read by its words (`maxRetries` is
+    // `max` then `retries`), which the terms above, in small letters, no
+    // longer say: the member of that name is found whole.
+    const written = namesWritten(query, symbols);
+    for (const name of written) {
+      for (const r of this.queries.findObjectMembers(name, { limit: opts.searchLimit, budget })) add(r);
+    }
+    // A member the question names, letter for letter, is the answer: the
+    // members that only share a word with that name (`invoiceGraceNotice` and
+    // every `invoice…`) are not shown beside it.
+    const names = new Set(written);
+    const named = [...members.values()].filter((r) => names.has(r.node.name));
+    if (named.length > 0) return named.sort((a, b) => b.score - a.score).slice(0, opts.searchLimit);
+    return [...members.values()].sort((a, b) => b.score - a.score).slice(0, opts.searchLimit);
+  }
+
+  /**
+   * The members a query names: one of `symbols` is the whole name, letter for
+   * letter, and is written as only a name is (`sessionIdleMinutes`,
+   * `max_retries`, `BATCH_SIZES`). A word that is a member's name somewhere
+   * is not one: `ERROR` at the head of a pasted log is every property called
+   * `error`, and `timeout` every field of that name. Index seeks only.
+   */
+  private findMembersNamed(query: string, symbols: string[], opts: Required<FindRelevantContextOptions>, isTestQuery: boolean): SearchResult[] {
+    const names = namesWritten(query, symbols);
+    if (names.length === 0) return [];
+    const named = new Set(names);
+    const out = new Map<string, SearchResult>();
+    for (const r of this.queries.findNodesByExactName(names, { kinds: MEMBER_NODE_KINDS, limit: opts.searchLimit })) {
+      if (named.has(r.node.name)) out.set(r.node.id, r);
+    }
+    const budget = { chars: QueryBuilder.OBJECT_MEMBER_SCAN_CHARS };
+    for (const name of names) {
+      for (const r of this.queries.findObjectMembers(name, { limit: opts.searchLimit, budget })) {
+        if (r.node.name === name) out.set(r.node.id, r);
+      }
+    }
+    return [...out.values()].filter((r) => isTestQuery || !isTestFile(r.node.filePath)).slice(0, opts.searchLimit);
+  }
+
+  /**
+   * The members of object literals whose names hold two different words of
+   * `query` (`session idle` and `sessionIdleMinutes`), read from the lists.
+   * A member one word finds is as likely chance as the answer when the query
+   * matched declarations too, and is left to {@link findMembers}. So is one
+   * that two words of its comment find: the text index gives those in no
+   * order, and ranking them reads every member that matches.
+   */
+  private findMembersByTwoWords(query: string, opts: Required<FindRelevantContextOptions>, isTestQuery: boolean): SearchResult[] {
+    // The words the query writes as words. The parts of a name it writes
+    // (`get`, `edges` and `kinds` of `getOutgoingEdgesToKinds`) are not words
+    // it said: two of them find every member that shares them with the name.
+    const written = new Set(query.split(/[^A-Za-z0-9_$]+/).filter((token) => token.length > 0 && !isWrittenAsAName(token)).map((token) => token.toLowerCase()));
+    // One word for each group of a word and its stems, the shortest: as the
+    // start of a word it finds what the others would.
+    const groups: string[] = [];
+    for (const term of [...extractSearchTerms(query)].sort((a, b) => a.length - b.length)) {
+      const lower = term.toLowerCase();
+      if (![...written].some((word) => word.startsWith(lower))) continue;
+      if (lower.length < 3 || groups.some((g) => lower.includes(g))) continue;
+      groups.push(lower);
+      if (groups.length >= MEMBER_WORDS_PER_QUERY) break;
+    }
+    if (groups.length < 2) return [];
+    return this.queries.findObjectMembersHoldingTwo(groups, { limit: opts.searchLimit })
+      .filter((r) => isTestQuery || !isTestFile(r.node.filePath));
   }
 
   /**
@@ -478,7 +653,12 @@ export class ContextBuilder {
     // === HYBRID SEARCH ===
 
     // Step 1: Extract potential symbol names from query
-    const symbolsFromQuery = extractSymbolsFromQuery(query);
+    const anchored = opts.exactNamesOnly;
+    // The names an anchored caller resolved come first: the patterns below miss
+    // a name with a digit in it, and nothing else looks one up once the word
+    // search is off.
+    const symbolsFromQuery = [...new Set([...opts.exactNames, ...extractSymbolsFromQuery(query)])]
+      .slice(0, MAX_QUERY_SYMBOLS);
     logDebug('Extracted symbols from query', { query, symbols: symbolsFromQuery });
 
     // Step 2: Look up exact matches for extracted symbols
@@ -549,7 +729,7 @@ export class ContextBuilder {
     // When the user writes "REST", "bulk", or "allocation", they usually mean classes
     // like RestController, BulkRequest, AllocationService — not nodes named exactly that.
     // Also tries stem variants: "caching" → "cache" finds Cache, CacheBuilder.
-    if (symbolsFromQuery.length > 0) {
+    if (symbolsFromQuery.length > 0 && !anchored) {
       const definitionKinds: NodeKind[] = ['class', 'interface', 'struct', 'union', 'trait',
         'protocol', 'enum', 'type_alias'];
       // Expand symbols with stem variants for broader definition matching
@@ -619,13 +799,35 @@ export class ContextBuilder {
       }
     }
 
+    // Step 2d: COBOL copybook members (#2342). `COPY CVACT01Y` / `EXEC SQL
+    // INCLUDE MYCOPYBOOK` are `import` nodes, which the default kind filter
+    // drops — so a query naming a copybook found nothing at all, though the
+    // include statement and the copybook are exactly what it asks for. Gathered
+    // apart from the kind-filtered channels and admitted ahead of them below,
+    // like an exact filename. Honors an explicit kind filter that leaves
+    // imports out.
+    const allowsIncludes = options.nodeKinds === undefined
+      || options.nodeKinds.length === 0
+      || options.nodeKinds.includes('import');
+    const copybooks = allowsIncludes
+      ? this.findCopybookEntries(query)
+      : { entries: [], members: new Set<string>() };
+
     // Step 3: Run text search for natural language term matching
     // This catches file-name and node-name matches that semantic search may miss,
     // which is critical for template-heavy codebases (e.g., Liquid/Shopify themes)
     // where file names are the primary identifiers.
     let textResults: SearchResult[] = [];
     try {
-      const searchTerms = extractSearchTerms(query);
+      // A copybook member Step 2d resolved is not searched again as text: its
+      // only FTS hits are the import nodes this channel excludes, so the search
+      // fell through to the fuzzy fallback and returned whatever program name
+      // sat within edit distance (`CVACT01Y` → `CBACT01C`).
+      const searchTerms = anchored
+        ? []
+        : extractSearchTerms(query)
+          .filter((term) => !copybooks.members.has(term.toUpperCase()))
+          .slice(0, MAX_QUERY_TERMS);
       if (searchTerms.length > 0) {
         // Search each term individually to get broader coverage,
         // then boost results that match multiple terms
@@ -745,7 +947,7 @@ export class ContextBuilder {
     // than nodes matching just one generic term. Without this, "ExecutionUtils"
     // (matches only "execution") fills budget slots meant for "ShardSearchRequest"
     // (matches "shard" + "search" + "request").
-    const queryTermsForBoost = extractSearchTerms(query);
+    const queryTermsForBoost = extractSearchTerms(query).slice(0, MAX_QUERY_TERMS);
     if (queryTermsForBoost.length >= 2) {
       // Group terms that are substrings of each other (stem variants of the same
       // root word). "indexed", "indexe", "index" should count as ONE concept match,
@@ -829,7 +1031,7 @@ export class ContextBuilder {
     // FTS can't find "Search" inside "TransportSearchAction" (one FTS token).
     // LIKE reliably finds these substring matches. Results are appended with
     // guaranteed slots so they don't compete with higher-scoring prefix matches.
-    if (symbolsFromQuery.length > 0) {
+    if (symbolsFromQuery.length > 0 && !anchored) {
       const camelDefinitionKinds: NodeKind[] = ['class', 'interface', 'struct', 'union', 'trait',
         'protocol', 'enum', 'type_alias'];
       // Callable kinds participate too: in service-layer codebases the
@@ -839,6 +1041,18 @@ export class ContextBuilder {
       // SEPARATE LIKE batch so one hot single-word term can't crowd classes
       // out of the length-ordered 200-row batch.
       const camelCallableKinds: NodeKind[] = ['function', 'method', 'component'];
+      // A path's relevance to the query depends on nothing else, and the
+      // candidates of every term share their files: score each path once.
+      const isDeprioritized = this.deprioritizedPaths();
+      const pathScores = new Map<string, number>();
+      const pathScoreOf = (filePath: string): number => {
+        let score = pathScores.get(filePath);
+        if (score === undefined) {
+          score = scorePathRelevance(filePath, query, undefined, isDeprioritized(filePath));
+          pathScores.set(filePath, score);
+        }
+        return score;
+      };
       const camelSearchedTerms = new Set<string>();
       const searchIdSet = new Set(searchResults.map(r => r.node.id));
       // Track per-node term hits for multi-term boosting
@@ -888,12 +1102,7 @@ export class ContextBuilder {
           if (searchIdSet.has(r.node.id)) continue;
           if (isTestFile(r.node.filePath) && !isTestQuery) continue;
 
-          const pathScore = scorePathRelevance(
-            r.node.filePath,
-            query,
-            undefined,
-            this.isDeprioritized(r.node.filePath),
-          );
+          const pathScore = pathScoreOf(r.node.filePath);
           const brevityBonus = Math.max(0, 6 - (name.length - titleCased.length) / 4);
           termCandidates.push({ node: r.node, score: 8 + brevityBonus + pathScore });
         }
@@ -980,12 +1189,7 @@ export class ContextBuilder {
         const compoundResults: SearchResult[] = [];
         for (const [, entry] of compoundTermMap) {
           if (entry.terms.size >= 2) {
-            const pathScore = scorePathRelevance(
-              entry.node.filePath,
-              query,
-              undefined,
-              this.isDeprioritized(entry.node.filePath),
-            );
+            const pathScore = pathScoreOf(entry.node.filePath);
             const brevityBonus = Math.max(0, 6 - entry.node.name.length / 8);
             compoundResults.push({
               node: entry.node,
@@ -1011,6 +1215,37 @@ export class ContextBuilder {
     // Filter by minimum score
     let filteredResults = searchResults.filter((r) => r.score >= opts.minScore);
 
+    // A member can be what a query asks about (#3408): a field of a settings
+    // object, an interface member, a class field, found by its name or by a
+    // word of the comment above it. Members are left out of the search above,
+    // which looks for the declarations a question is about. When that search
+    // found nothing, any word may find one. When it found declarations, a
+    // member is shown beside them only if the question says more of it than a
+    // word: its name, or two of its words. Only when the caller named no kinds
+    // of its own.
+    let memberEntryIds: Set<string> | null = null;
+    if (options.nodeKinds === undefined && exactFileMatches.length === 0 && copybooks.entries.length === 0) {
+      if (filteredResults.length === 0 && !anchored) {
+        filteredResults = this.findMembers(query, symbolsFromQuery, opts, isTestQuery);
+        memberEntryIds = new Set(filteredResults.map((r) => r.node.id));
+      } else if (filteredResults.length > 0) {
+        const taken = new Set(filteredResults.map((r) => r.node.id));
+        const named = this.findMembersNamed(query, symbolsFromQuery, opts, isTestQuery).filter((r) => !taken.has(r.node.id));
+        for (const r of named) taken.add(r.node.id);
+        const worded = anchored ? [] : this.findMembersByTwoWords(query, opts, isTestQuery).filter((r) => !taken.has(r.node.id));
+        // The ones the question names lead, in at most half the entry points,
+        // as a copybook's do. The ones two of its words found follow what the
+        // search found, in at most a quarter: words are less than a name.
+        const leading = named.slice(0, Math.ceil(opts.searchLimit / 2));
+        const following = worded.slice(0, Math.ceil(opts.searchLimit / 4));
+        if (leading.length + following.length > 0) {
+          const kept = filteredResults.slice(0, Math.max(1, opts.searchLimit - leading.length - following.length));
+          filteredResults = [...leading, ...kept, ...following];
+          memberEntryIds = new Set([...leading, ...following].map((r) => r.node.id));
+        }
+      }
+    }
+
     // Resolve imports/exports to their actual definitions
     // If someone searches "terminal" and finds `import { TerminalPanel }`,
     // they want the TerminalPanel class, not the import statement
@@ -1024,6 +1259,30 @@ export class ContextBuilder {
         ...exactFileMatches,
         ...filteredResults.filter((result) => !exactFileIds.has(result.node.id)),
       ];
+    }
+
+    // A named copybook leads too: its own declarations, then its include
+    // statements. When the query also matched other things, the copybook takes
+    // at most half the entry slots so they are not capped away.
+    const copybookIds = new Set(copybooks.entries.map((r) => r.node.id));
+    const leafEntryIds = new Set<string>();
+    if (copybooks.entries.length > 0) {
+      const matchedElsewhere = new Set(filteredResults.map((r) => r.node.id));
+      const others = filteredResults.filter((r) => !copybookIds.has(r.node.id));
+      // Include statements in a file the rest of the query also matched come
+      // first ("COACTUPC CVACT01Y" wants COACTUPC's COPY, not the first one by
+      // path). Stable, so the declarations stay ahead of every include.
+      const otherFiles = new Set(others.map((r) => r.node.filePath));
+      const rank = (r: SearchResult): number =>
+        !isCopybookInclude(r.node) ? 0 : otherFiles.has(r.node.filePath) ? 1 : 2;
+      const ordered = [...copybooks.entries].sort((a, b) => rank(a) - rank(b));
+      const kept = others.length > 0 ? ordered.slice(0, Math.ceil(opts.searchLimit / 2)) : ordered;
+      // The copybook's own entries are not walked: an include statement has
+      // nothing to walk but the program around it, and a record layout's
+      // neighbourhood is whichever program happens to MOVE into it — walking
+      // either spent the answer on unrelated paragraphs of an including program.
+      for (const r of kept) if (!matchedElsewhere.has(r.node.id)) leafEntryIds.add(r.node.id);
+      filteredResults = [...kept, ...others];
     }
 
     // Cap entry points so traversal budget isn't spread too thin.
@@ -1048,6 +1307,8 @@ export class ContextBuilder {
         symbolsFromQuery.filter(isDistinctiveIdentifier).map(s => s.toLowerCase())
       );
       const anyStrong = filteredResults.some(r => {
+        // A copybook the query named is an exact identifier match, not prose.
+        if (copybookIds.has(r.node.id)) return true;
         if (distinctive.has(r.node.name.toLowerCase())) return true;
         const nameLower = r.node.name.toLowerCase();
         const dirSegs = path.dirname(r.node.filePath).toLowerCase().split('/');
@@ -1068,6 +1329,38 @@ export class ContextBuilder {
       roots.push(result.node.id);
     }
 
+    // A member the fallback above found is not walked (#3408). Around it is
+    // the declaration that holds it and that declaration's other members, and
+    // the walk read every one of those to keep none: 50 ms for one field of an
+    // object of ten thousand. What says where a member belongs is what holds
+    // it, so that is added: the nodes above it, up to the declaration.
+    if (memberEntryIds) {
+      for (const result of filteredResults) {
+        if (!memberEntryIds.has(result.node.id)) continue;
+        leafEntryIds.add(result.node.id);
+        // A listed member has no row and no edge: what holds it is the
+        // declaration its id names.
+        const listedOwner = listedMemberOwnerId(result.node.id);
+        if (listedOwner !== null) {
+          const owner = this.queries.getNodeById(listedOwner);
+          if (owner && !nodes.has(owner.id)) nodes.set(owner.id, owner);
+          continue;
+        }
+        let id = result.node.id;
+        for (let level = 0; level < MEMBER_OWNER_MAX_LEVELS; level++) {
+          const held = this.queries.getIncomingEdges(id, ['contains'])[0];
+          const owner = held ? this.queries.getNodeById(held.source) : null;
+          if (!held || !owner || owner.kind === 'file') break;
+          if (!nodes.has(owner.id)) {
+            nodes.set(owner.id, owner);
+            edges.push(held);
+          }
+          if (!MEMBER_NODE_KINDS.includes(owner.kind)) break;
+          id = owner.id;
+        }
+      }
+    }
+
     // Expand type hierarchy for class/interface entry points.
     // BFS often exhausts its per-entry-point budget on contained methods
     // before reaching extends/implements neighbors. This dedicated step
@@ -1080,13 +1373,16 @@ export class ContextBuilder {
       if (hierarchyNodesAdded >= maxHierarchyNodes) break;
       if (typeHierarchyKinds.has(result.node.kind)) {
         const hierarchy = this.traverser.getTypeHierarchy(result.node.id);
+        // The budget holds per node: a widely implemented interface brings
+        // its whole descendant tree (IDisposable: hundreds of types).
         for (const [id, node] of hierarchy.nodes) {
-          if (!nodes.has(id)) {
+          if (!nodes.has(id) && hierarchyNodesAdded < maxHierarchyNodes) {
             nodes.set(id, node);
             hierarchyNodesAdded++;
           }
         }
         for (const edge of hierarchy.edges) {
+          if (!nodes.has(edge.source) || !nodes.has(edge.target)) continue;
           const exists = edges.some(
             (e) => e.source === edge.source && e.target === edge.target && e.kind === edge.kind
           );
@@ -1127,6 +1423,7 @@ export class ContextBuilder {
 
     // Traverse from each entry point
     for (const result of filteredResults) {
+      if (leafEntryIds.has(result.node.id)) continue;
       const traversalResult = this.traverser.traverseBFS(result.node.id, {
         maxDepth: opts.traversalDepth,
         edgeKinds: opts.edgeKinds && opts.edgeKinds.length > 0 ? opts.edgeKinds : undefined,
@@ -1269,7 +1566,47 @@ export class ContextBuilder {
       }
     }
 
-    return { nodes: finalNodes, edges: finalEdges, roots, confidence };
+    const memberRoots = memberEntryIds ? roots.filter((id) => memberEntryIds.has(id) && finalNodes.has(id)) : [];
+    return { nodes: finalNodes, edges: finalEdges, roots, confidence, ...(memberRoots.length > 0 ? { memberRoots } : {}) };
+  }
+
+  /**
+   * Entry points for the COBOL copybooks a query names (#2342): each indexed
+   * copybook's top-level declarations (its record layouts, or the paragraphs
+   * of a procedure copybook), then the include statements themselves — taken
+   * round-robin across the named members, so one widely-included copybook
+   * cannot crowd out another the query also names. `members` holds the
+   * matched member names, upper-cased. Both are empty when the query names no
+   * copybook, which is every query on a project without COBOL.
+   */
+  private findCopybookEntries(query: string): { entries: SearchResult[]; members: Set<string> } {
+    const named = findNamedCopybooks(this.queries, query);
+    const members = new Set(named.map((c) => c.member.toUpperCase()));
+    const entries: SearchResult[] = [];
+    const seen = new Set<string>();
+    const add = (node: Node): void => {
+      if (seen.has(node.id)) return;
+      seen.add(node.id);
+      entries.push({ node, score: 1 });
+    };
+    for (const copybook of named) {
+      for (const file of copybook.files) {
+        const declarationIds = this.queries.getOutgoingEdges(file.id, ['contains']).map((e) => e.target);
+        [...this.queries.getNodesByIds(declarationIds).values()]
+          .filter((n) => n.kind !== 'import' && n.kind !== 'export')
+          .sort((a, b) => a.startLine - b.startLine || a.id.localeCompare(b.id))
+          .slice(0, MAX_COPYBOOK_DECLARATION_ENTRIES)
+          .forEach(add);
+      }
+    }
+    const longest = Math.max(0, ...named.map((c) => c.includes.length));
+    for (let i = 0; i < longest; i++) {
+      for (const copybook of named) {
+        const include = copybook.includes[i];
+        if (include) add(include);
+      }
+    }
+    return { entries, members };
   }
 
   /**

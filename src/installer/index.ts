@@ -3,8 +3,10 @@
  *
  * Multi-target: writes MCP server config + instructions for the
  * agents the user picks (Claude Code, Cursor, Codex CLI, opencode,
- * Hermes Agent, Gemini CLI, Antigravity IDE, Kiro, and GitHub
- * Copilot in VS Code / the Copilot CLI / JetBrains IDEs).
+ * Hermes Agent, Gemini CLI, Antigravity IDE, Kiro, GitHub Copilot in
+ * VS Code / the Copilot CLI / JetBrains IDEs, IBM Bob, Factory Droid,
+ * Windsurf, Qwen Code, DeepSeek Harness, Grok Build, Kimi Code, the
+ * Qoder CLI, and Pi).
  * Defaults to the Claude-only behavior for backwards compatibility
  * when no targets are explicitly chosen and nothing else is detected.
  *
@@ -22,13 +24,13 @@ import {
   getTarget,
   resolveTargetFlag,
 } from './targets/registry';
-import type { AgentTarget, Location, TargetId } from './targets/types';
+import type { AgentTarget, Location, TargetId, WriteResult } from './targets/types';
 // Import the lightweight submodules directly (not the ../sync barrel, which
 // re-exports FileWatcher and would transitively pull in ../extraction — the
 // installer must stay importable even when native modules can't load).
 import { watchDisabledReason } from '../sync/watch-policy';
 import { isGitRepo, isSyncHookInstalled, installGitSyncHook } from '../sync/git-hooks';
-import { getCodeGraphDir } from '../directory';
+import { getCodeGraphDir, unsafeIndexRootReason } from '../directory';
 import { getTelemetry, TELEMETRY_DOCS } from '../telemetry';
 import { maybeOfferBetaSignup } from './beta-signup';
 
@@ -161,16 +163,17 @@ export async function runInstallerWithOptions(opts: RunInstallerOptions): Promis
     }
   }
 
-  // Step 4: auto-allow permissions (only meaningful for Claude;
-  // skipped silently by other targets).
+  // Step 4: auto-allow permissions (only meaningful for Claude Code and
+  // Qwen Code; skipped silently by other targets).
+  const autoAllowAgents = targets.filter((t) => t.id === 'claude' || t.id === 'qwen').map((t) => t.displayName);
   let autoAllow: boolean;
   if (opts.autoAllow !== undefined) {
     autoAllow = opts.autoAllow;
   } else if (useDefaults) {
     autoAllow = true;
-  } else if (targets.some((t) => t.id === 'claude')) {
+  } else if (autoAllowAgents.length > 0) {
     const ans = await clack.confirm({
-      message: 'Auto-allow CodeGraph commands? (Skips permission prompts in Claude Code)',
+      message: `Auto-allow CodeGraph commands? (Skips permission prompts in ${autoAllowAgents.join(' and ')})`,
       initialValue: true,
     });
     if (clack.isCancel(ans)) {
@@ -205,21 +208,21 @@ export async function runInstallerWithOptions(opts: RunInstallerOptions): Promis
     }
   }
 
-  // Step 4¾: front-load prompt hook (Claude Code only). A UserPromptSubmit hook
-  // that runs `codegraph prompt-hook` — it injects codegraph_explore context on
+  // Step 4¾: front-load prompt hook. A UserPromptSubmit hook that runs
+  // `codegraph prompt-hook` — it injects codegraph_explore context on
   // structural ("how / where / trace / impact") prompts so the agent reliably
-  // reaches for the graph instead of grepping. Opt-in, default-yes. Only Claude
-  // Code has UserPromptSubmit, so it's offered only when Claude is a target;
-  // other targets ignore the option. `undefined` (no Claude / not asked) leaves
-  // any existing hook untouched.
+  // reaches for the graph instead of grepping. Opt-in, default-yes. Offered
+  // only when a chosen target has such a hook (Claude Code, Codex CLI: #3335);
+  // other targets ignore the option. `undefined` (none of them / not asked)
+  // leaves any existing hook untouched.
   let promptHook: boolean | undefined;
-  if (targets.some((t) => t.id === 'claude')) {
+  const hookQuestion = promptHookQuestion(targets);
+  if (hookQuestion !== null) {
     if (useDefaults) {
       promptHook = true; // --yes → on
     } else {
       const ans = await clack.confirm({
-        message:
-          'Front-load CodeGraph on “how / where / trace” prompts? Auto-injects structural context so answers need fewer steps (adds a moment to those prompts; Claude Code only).',
+        message: hookQuestion,
         initialValue: true,
       });
       if (clack.isCancel(ans)) {
@@ -380,13 +383,13 @@ export function uninstallTargets(
   });
 }
 
-export type RefreshStatus = 'refreshed' | 'unchanged' | 'not-configured' | 'unsupported';
+export type RefreshStatus = 'refreshed' | 'unchanged' | 'not-configured' | 'unsupported' | 'failed';
 
 /**
  * Per-target outcome of a refresh sweep. `refreshed` means at least one
  * filesystem entry was created, updated, or removed; `unchanged` means the target was
- * already current (every write reported byte-identical); the other two
- * mirror `UninstallStatus`.
+ * already current (every write reported byte-identical); `failed` means a
+ * write threw (`error` says why); the other two mirror `UninstallStatus`.
  */
 export interface RefreshReport {
   id: TargetId;
@@ -395,6 +398,19 @@ export interface RefreshReport {
   status: RefreshStatus;
   /** Absolute paths created, updated, or removed by the refresh. */
   changedPaths: string[];
+  /** Why the refresh of this target failed (status `failed` only). */
+  error?: string;
+}
+
+/**
+ * The front-load question, naming the chosen agents it applies to, or null
+ * when none of them has a prompt hook and there is nothing to ask.
+ */
+export function promptHookQuestion(targets: readonly AgentTarget[]): string | null {
+  const names = targets.filter((t) => t.supportsPromptHook).map((t) => t.displayName);
+  if (names.length === 0) return null;
+  const where = names.length === 1 ? `${names[0]} only` : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+  return `Front-load CodeGraph on “how / where / trace” prompts? Auto-injects structural context so answers need fewer steps (adds a moment to those prompts; ${where}).`;
 }
 
 /**
@@ -409,7 +425,10 @@ export interface RefreshReport {
  *   - targets that aren't `alreadyConfigured` are skipped untouched;
  *   - permissions are not written (`autoAllow: false`) and the prompt
  *     hook is left as-is (`promptHook: undefined`), so choices the user
- *     made at install time — or by hand since — are preserved.
+ *     made at install time — or by hand since — are preserved;
+ *   - a `local` sweep from a folder that holds no project — the home
+ *     folder, a folder above it, a filesystem root: the folders `init`
+ *     refuses — finds nothing configured there (see below).
  *
  * Every write underneath is the targets' own idempotent upsert, so a
  * re-run on an already-current machine reports `unchanged` everywhere.
@@ -420,15 +439,33 @@ export function refreshTargets(
   targets: readonly AgentTarget[],
   location: Location,
 ): RefreshReport[] {
+  // A local install belongs to the project the command runs in. `codegraph
+  // upgrade` sweeps both locations from wherever the terminal is, and a new
+  // terminal opens in the home folder, where an agent's project file and its
+  // user-wide one are the same file (`./.cursor/mcp.json` is
+  // `~/.cursor/mcp.json`). Detection there takes the global install for a
+  // local one, and re-installing it as local rewrites the user's own setup:
+  // Cursor's server gets pinned to the home folder, and `~/AGENTS.md`,
+  // `~/GEMINI.md` and `~/QWEN.md` appear (#3234). No project, no local install.
+  const noProjectHere = location === 'local' && unsafeIndexRootReason(process.cwd()) !== null;
   return targets.map((target) => {
     const base = { id: target.id, displayName: target.displayName, location };
     if (!target.supportsLocation(location)) {
       return { ...base, status: 'unsupported' as const, changedPaths: [] };
     }
-    if (!target.detect(location).alreadyConfigured) {
+    if (noProjectHere || !target.detect(location).alreadyConfigured) {
       return { ...base, status: 'not-configured' as const, changedPaths: [] };
     }
-    const result = target.install(location, { autoAllow: false, promptHook: undefined });
+    let result: WriteResult;
+    try {
+      result = target.install(location, { autoAllow: false, promptHook: undefined });
+    } catch (err) {
+      // One agent's file that can't be written (a symbolic link to a
+      // read-only file, say: #2721) must not stop the rest of the sweep
+      // `codegraph upgrade` runs.
+      const error = err instanceof Error ? err.message : String(err);
+      return { ...base, status: 'failed' as const, changedPaths: [], error };
+    }
     const changedPaths = result.files
       .filter((f) => f.action === 'created' || f.action === 'updated' || f.action === 'removed')
       .map((f) => f.path);
@@ -469,8 +506,8 @@ export async function runUninstaller(opts: RunUninstallerOptions): Promise<void>
     const sel = await clack.select({
       message: 'Remove CodeGraph from all your projects, or just this one?',
       options: [
-        { value: 'global' as const, label: 'All projects (global)', hint: '~/.claude, ~/.cursor, ~/.codex, ~/.config/opencode, ~/.hermes, ~/.gemini, ~/.kiro, ~/.copilot, ~/.config/github-copilot' },
-        { value: 'local'  as const, label: 'Just this project (local)', hint: './.claude, ./.cursor, ./.vscode, ./opencode.jsonc, ./.gemini, ./.kiro' },
+        { value: 'global' as const, label: 'All projects (global)', hint: '~/.claude, ~/.cursor, ~/.codex, ~/.config/opencode, ~/.hermes, ~/.gemini, ~/.kiro, ~/.copilot, ~/.config/github-copilot, ~/.bob, ~/.factory, ~/.codeium/windsurf, ~/.qwen, ~/.dsh, ~/.grok, ~/.kimi-code, ~/.qoder, ~/.pi' },
+        { value: 'local'  as const, label: 'Just this project (local)', hint: './.claude, ./.cursor, ./.vscode, ./opencode.jsonc, ./.gemini, ./.kiro, ./.bob, ./.factory, ./.qwen, ./.grok, ./.kimi-code, ./.qoder, ./.pi' },
       ],
       initialValue: 'global' as const,
     });
@@ -506,10 +543,14 @@ export async function runUninstaller(opts: RunUninstallerOptions): Promise<void>
         clack.log.success(`${r.displayName}: removed ${tildify(p)}`);
       }
     } else if (r.status === 'not-configured') {
-      clack.log.info(`${r.displayName}: not configured — nothing to remove`);
+      clack.log.info(r.notes.length > 0 ? `${r.displayName}: nothing removed` : `${r.displayName}: not configured — nothing to remove`);
     } else {
       clack.log.info(`${r.displayName}: skipped — ${r.notes[0] ?? 'unsupported location'}`);
+      continue;
     }
+    // What a target couldn't remove on its own (e.g. a Codex entry inside
+    // an inline table, #2562).
+    for (const note of r.notes) clack.log.warn(`${r.displayName}: ${note}`);
   }
 
   // Step 4: for local uninstall, the index dir is separate — point at
@@ -718,6 +759,13 @@ export async function offerWatchFallback(
     clack.log.warn(
       `Could not install git hooks${result.skipped ? ` (${result.skipped})` : ''}. ` +
       'Run `codegraph sync` after changes instead.',
+    );
+  }
+  if (result.unsupported && result.unsupported.length > 0) {
+    clack.log.warn(
+      `Left your ${result.unsupported.join(', ')} hook${result.unsupported.length > 1 ? 's' : ''} unchanged — ` +
+      `${result.unsupported.length > 1 ? 'they are' : 'it is'} not a shell script. ` +
+      `Add \`codegraph sync ${projectPath}\` to ${result.unsupported.length > 1 ? 'them' : 'it'} to refresh the index there too.`,
     );
   }
 }

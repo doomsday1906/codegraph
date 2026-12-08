@@ -15,28 +15,39 @@ import {
   ExtractionError,
   UnresolvedReference,
 } from '../types';
-import { getParser, detectLanguage, isLanguageSupported, isFileLevelOnlyLanguage } from './grammars';
-import { NodeIdAllocator, getNodeText, getChildByField, getPrecedingDocstring } from './tree-sitter-helpers';
-import { FN_REF_SPECS, captureFnRefCandidates, type FnRefSpec, type FnRefCandidate } from './function-ref';
-import { isGeneratedFile } from './generated-detection';
+import { getParser, detectLanguage, isLanguageSupported, isFileLevelOnlyLanguage, isGrammarLoaded } from './grammars';
+import { NodeIdAllocator, getNodeText, getChildByField, getPrecedingDocstring, BUILTIN_TYPE_NAMES, namedArgCount, namedChildrenOf, childrenOf, sliceUnits, initSignature as initSignatureOf, INIT_SIGNATURE_CHARS } from './tree-sitter-helpers';
+import { FN_REF_SPECS, captureFnRefCandidates, goScopedFnRefScopes, type FnRefSpec, type FnRefCandidate } from './function-ref';
+import { isGeneratedFile, isMinifiedContent } from './generated-detection';
 import type { LanguageExtractor, ExtractorContext } from './tree-sitter-types';
 import { EXTRACTORS } from './languages';
-import { stripCppTemplateArgs, isCppConstructorDeclaration } from './languages/c-cpp';
-import { rustImplTypeName } from './languages/rust';
+import { stripCppTemplateArgs, isCppConstructorDeclaration, cAliasTypeNames, cDeclaratorIdentifier, cMemberTypeNames, isClassLikeDefinition, isUnnamedMemberType, type CTypeName } from './languages/c-cpp';
+import { NestedIntervals, scanCppBraceScopes, type CppBraceScopes } from './languages/cpp-brace-scopes';
+import { appendCppMacroMethods } from './languages/cpp-macro-methods';
+import { rustImplItemOwner, rustImplTypeName } from './languages/rust';
+import { rustDeclaredExpressionMacros, rustMacroArgRefs } from './languages/rust-macro-calls';
+import { goAliasTypeNames, goEmbeddedTypeName, goInterfaceMethodTypeNames, goStructFieldTypeNames } from './languages/go';
+import {
+  dartMisparsedCtor, dartMisparsedCtorIn, dartMisparsedGenericCall, dartReceiverOf, dartTypeArgumentsType,
+  isDartTypeName, pushDartTypeAliasRefs, pushDartTypeRefs,
+} from './languages/dart';
+import { cfmlConstructedComponent, cfmlCreatedComponent, isCfIncludeCall } from './languages/cfscript';
 import { LiquidExtractor } from './liquid-extractor';
 import { RazorExtractor } from './razor-extractor';
 import { SvelteExtractor } from './svelte-extractor';
 import { AstroExtractor } from './astro-extractor';
 import { DfmExtractor } from './dfm-extractor';
+import { PASCAL_SYSTEM_NAMES } from './languages/pascal-system';
 import { VueExtractor } from './vue-extractor';
 import { MyBatisExtractor } from './mybatis-extractor';
 import { CfmlExtractor } from './cfml-extractor';
+import { extractObjcpp } from './objcpp-extractor';
 import { tryKernelExtract, takeDeferredPreParse } from './kernel';
+import { indexParseBudgetMs, parseTimeoutMessage, parseWithinBudget } from './parse-budget';
 import { commonJsRequireRefs } from './commonjs-requires';
-import {
-  getAllFrameworkResolvers,
-  getApplicableFrameworks,
-} from '../resolution/frameworks';
+import { frameworks } from './lazy-frameworks';
+import { pushAll } from '../utils';
+import { indexedMemberName } from '../search/object-member-names';
 
 // Re-export for backward compatibility
 export { generateNodeId } from './tree-sitter-helpers';
@@ -63,9 +74,10 @@ const REACT_COMPONENT_HOCS = new Set(['forwardRef', 'memo', 'React.forwardRef', 
  * inside a type literal (`type Handle = { stop(): void }`), whose members
  * `extractTypeAlias` already extracts and attaches to the alias (#359) — take
  * the fallback and the file gains a phantom top-level `function stop` beside
- * the real `Handle::stop`.
+ * the real `Handle::stop`. An abstract class's `abstract send(): void` is
+ * one too.
  */
-const SIGNATURE_METHOD_NODE_TYPES = new Set(['method_signature']);
+const SIGNATURE_METHOD_NODE_TYPES = new Set(['method_signature', 'abstract_method_signature']);
 
 /** Vue store collections whose object-literal members are the symbols an agent
  *  looks for. Extracted as function nodes so `actions`/`mutations`/`getters` are
@@ -162,8 +174,7 @@ function extractNameRaw(node: SyntaxNode, source: string, extractor: LanguageExt
 
   // For Dart method_signature, look inside inner signature types
   if (node.type === 'method_signature') {
-    for (let i = 0; i < node.namedChildCount; i++) {
-      const child = node.namedChild(i);
+    for (const child of namedChildrenOf(node)) {
       if (child && (
         child.type === 'function_signature' ||
         child.type === 'getter_signature' ||
@@ -172,8 +183,7 @@ function extractNameRaw(node: SyntaxNode, source: string, extractor: LanguageExt
         child.type === 'factory_constructor_signature'
       )) {
         // Find identifier inside the inner signature
-        for (let j = 0; j < child.namedChildCount; j++) {
-          const inner = child.namedChild(j);
+        for (const inner of namedChildrenOf(child)) {
           if (inner?.type === 'identifier') {
             return getNodeText(inner, source);
           }
@@ -191,8 +201,7 @@ function extractNameRaw(node: SyntaxNode, source: string, extractor: LanguageExt
   }
 
   // Fall back to first identifier child
-  for (let i = 0; i < node.namedChildCount; i++) {
-    const child = node.namedChild(i);
+  for (const child of namedChildrenOf(node)) {
     if (
       child &&
       (child.type === 'identifier' ||
@@ -205,6 +214,24 @@ function extractNameRaw(node: SyntaxNode, source: string, extractor: LanguageExt
   }
 
   return '<anonymous>';
+}
+
+/**
+ * The type a Java or TypeScript supertype clause names, without its type
+ * arguments: `Store` for `implements Store<String>`, `a.Base` for `extends
+ * a.Base<Integer>`, `ns.Other` for TypeScript's `implements ns.Other<number>`.
+ * The grammars wrap a parameterized supertype in a `generic_type` whose first
+ * child is the name; the index holds the interface or class under that name,
+ * so the full text (`Store<String>`) matched nothing and a class implementing
+ * a generic interface had no `implements` edge, nor the interface-impl links
+ * that follow from it. Any other node is its own text, as before.
+ */
+function supertypeName(node: SyntaxNode, source: string): string {
+  if (node.type === 'generic_type') {
+    const named = node.namedChildren.find((c: SyntaxNode) => c.type !== 'type_arguments');
+    if (named) return getNodeText(named, source);
+  }
+  return getNodeText(node, source);
 }
 
 /**
@@ -240,33 +267,26 @@ function scalaBaseTypeName(node: SyntaxNode | null, source: string): string | nu
 }
 
 /**
- * Resolve the declared identifier inside a C declarator. A `declaration`'s
- * `declarator` field nests the name through `init_declarator` (with value),
- * `pointer_declarator`/`array_declarator`/`parenthesized_declarator`
- * wrappers (each via their own `declarator` field) down to an `identifier`.
- * A `function_declarator` means the declaration is a function prototype (or a
- * function-pointer var) — return null so it isn't extracted as a variable.
+ * The class a C# declared type names, as `new T()` would name it: `Foo`,
+ * `List<Foo>` → `List`, `Ns.Foo` / `global::Foo` → `Foo`, `Foo?` → `Foo`.
+ * Predefined, array, tuple and pointer types name no class → null. Mirrored
+ * in the kernel (csharp.rs class_type_name).
  */
-function cDeclaratorIdentifier(node: SyntaxNode | null): SyntaxNode | null {
-  let cur: SyntaxNode | null = node;
-  let guard = 0;
-  while (cur && guard++ < 12) {
-    switch (cur.type) {
-      case 'identifier':
-        return cur;
-      case 'function_declarator':
-        return null;
-      case 'init_declarator':
-      case 'pointer_declarator':
-      case 'array_declarator':
-      case 'parenthesized_declarator':
-        cur = getChildByField(cur, 'declarator');
-        break;
-      default:
-        return null;
-    }
+function csharpClassTypeName(node: SyntaxNode | null, source: string): string | null {
+  if (!node) return null;
+  switch (node.type) {
+    case 'identifier':
+      return getNodeText(node, source) || null;
+    case 'generic_name':
+      return csharpClassTypeName(node.namedChildren.find((c: SyntaxNode) => c.type === 'identifier') ?? null, source);
+    case 'qualified_name':
+    case 'alias_qualified_name':
+      return csharpClassTypeName(getChildByField(node, 'name'), source);
+    case 'nullable_type':
+      return csharpClassTypeName(getChildByField(node, 'type'), source);
+    default:
+      return null;
   }
-  return null;
 }
 
 /** First `simple_identifier` in `node`'s subtree (breadth-ish, first-found).
@@ -280,8 +300,7 @@ function firstSimpleIdentifier(node: SyntaxNode | null): SyntaxNode | null {
   while (stack.length > 0 && guard++ < 40) {
     const n = stack.shift()!;
     if (n.type === 'simple_identifier') return n;
-    for (let i = 0; i < n.namedChildCount; i++) {
-      const c = n.namedChild(i);
+    for (const c of n.namedChildren) {
       if (c) stack.push(c);
     }
   }
@@ -304,6 +323,32 @@ function swiftPropertyInfo(
     (c) => c.type === 'computed_property' || c.type === 'protocol_property_requirements',
   );
   return { nameNode: firstSimpleIdentifier(pattern), isLet, isComputed };
+}
+
+/**
+ * A Ruby constant, or a `scope_resolution` path of constants (`A::B::C`, a
+ * top-level `::A` / `::A::B`): what Ruby reads as a constant. A path through
+ * a value (`obj::Thing`, `self.class::LIMIT`) is not one.
+ */
+function isRubyConstantPath(node: SyntaxNode): boolean {
+  if (node.type === 'constant') return true;
+  if (node.type !== 'scope_resolution') return false;
+  const scope = getChildByField(node, 'scope');
+  return getChildByField(node, 'name')?.type === 'constant' && (!scope || isRubyConstantPath(scope));
+}
+
+/**
+ * The class a Ruby call receiver constructs, as written: `Foo` for
+ * `Foo.new(key)`, `Billing::Card` for `Billing::Card.new`, `::Foo` for
+ * `::Foo.new`. Null for any other receiver, a `new` on a value (`klass.new`)
+ * among them.
+ */
+function rubyConstructedClass(receiver: SyntaxNode, source: string): string | null {
+  if (receiver.type !== 'call') return null;
+  const method = getChildByField(receiver, 'method');
+  const made = getChildByField(receiver, 'receiver');
+  if (!method || getNodeText(method, source) !== 'new' || !made || !isRubyConstantPath(made)) return null;
+  return getNodeText(made, source);
 }
 
 /** True when `node` is (transitively) inside a C function body — i.e. a local,
@@ -338,7 +383,7 @@ const PHP_TYPE_NODES: ReadonlySet<string> = new Set([
  */
 const MEMBER_ACCESS_TYPES: ReadonlySet<string> = new Set([
   'field_access',                       // java (`Foo.BAR`)
-  'member_access_expression',           // c#  (`Foo.Bar`)
+  'member_access_expression',           // c# / vb.net (`Foo.Bar`)
   'navigation_expression',              // kotlin / swift (`Foo.bar`)
   'field_expression',                   // scala (`Foo.bar`)
   'class_constant_access_expression',   // php (`Foo::CONST`, `Foo::class`)
@@ -357,10 +402,33 @@ const MEMBER_ACCESS_TYPES: ReadonlySet<string> = new Set([
  * static read is pure duplication) — while adding real graph noise (+1813 edges /
  * +2448 `references` on excalidraw, the retrieval-perf benchmark, all pointing at
  * already-covered types). Don't re-add `member_expression`/`attribute` here.
+ * VB.NET (#2305) sends every member read with its receiver instead, and its
+ * resolver decides whether the receiver is a type (see extractVbMemberRead).
+ * Rust imports too, but a variant is usually written through a path that names
+ * its module, not its enum (`mode::Mode::A` under `use crate::mode;`), so no
+ * `use` names the enum at all (#2328).
  */
 const STATIC_MEMBER_LANGS: ReadonlySet<string> = new Set([
-  'java', 'csharp', 'kotlin', 'swift', 'scala', 'dart', 'php', 'cpp',
+  'java', 'csharp', 'kotlin', 'swift', 'scala', 'dart', 'php', 'cpp', 'vbnet', 'rust',
 ]);
+
+/**
+ * Parents of a Rust `scoped_identifier` that is not a member written as a
+ * value or a pattern: the prefix of a longer path, or a `use` tree.
+ */
+const RUST_NON_MEMBER_PATH_PARENTS: ReadonlySet<string> = new Set([
+  'scoped_identifier', 'scoped_type_identifier',
+  'use_declaration', 'use_list', 'scoped_use_list', 'use_as_clause', 'use_wildcard',
+]);
+
+/**
+ * VB.NET receivers no project type can be named: the namespace roots
+ * (`System.IO.Path`, `My.Settings`, `Global.X`) and the built-in type keywords
+ * (`String.Empty`, `Integer.MaxValue`). A read through one, or a path that
+ * starts with one, is never sent.
+ */
+const VB_NON_TYPE_RECEIVERS =
+  /^(?:Global|System|Microsoft|My|Boolean|Byte|Char|Date|Decimal|Double|Integer|Long|Object|SByte|Short|Single|String|UInteger|ULong|UShort)$/i;
 
 /**
  * Tree-sitter node kinds that represent constructor invocations
@@ -397,23 +465,252 @@ const LITERAL_RECEIVER_TYPES = new Set([
   // chars / runes / regex / booleans / null-likes
   'char_literal', 'character_literal', 'rune_literal', 'regex', 'regex_literal',
   'true', 'false', 'boolean_literal', 'bool_literal', 'none', 'null', 'nil',
-  'null_literal', 'undefined',
+  'nil_literal', 'null_literal', 'undefined',
   // collection literals
   'list', 'list_literal', 'array', 'array_literal', 'array_creation_expression',
   'dictionary', 'dict_literal', 'object', 'tuple', 'set',
 ]);
 
+/** A Kotlin receiver chain the resolver can type: `a.b`, `this.a`, up to four segments. */
+const KOTLIN_RECEIVER_CHAIN = /^(?:this|[A-Za-z_]\w*)(?:\.[A-Za-z_]\w*){1,3}$/;
 /**
  * Languages whose member calls go through the TS/JS grammars.
  */
 const TS_JS_CHAIN_LANGUAGES = new Set(['typescript', 'tsx', 'javascript', 'jsx']);
 
+/** Languages whose `class` node is a class expression (#2499). */
+const CLASS_EXPRESSION_LANGUAGES = new Set(['typescript', 'tsx', 'javascript', 'jsx', 'arkts']);
+
+/** A class expression's head, `class Widget extends Base`: its text up to the body. Mirrored in the kernel (tsjs extract_class). */
+function classExpressionHead(source: string, node: SyntaxNode, body: SyntaxNode): string {
+  return source.substring(node.startIndex, body.startIndex).replace(/[ \t\r\n]+$/, '');
+}
+
 /** Receiver node types (TS/JS grammars) that continue a member chain downward. */
 const TS_JS_CHAIN_RECEIVER_TYPES = new Set(['member_expression', 'subscript_expression']);
+
+/**
+ * A named object literal owns its function members (#2300): `const api = {
+ * load() {…}, save: () => {…} }`, the same object inside an IIFE or another
+ * function, or one hung on a path — `window.App = {…}`, `App.utils = {…}`.
+ * Each member is a `function` node qualified under its owner (`api::load`,
+ * `window.App::init`), and the calls written in it are its own. These are the
+ * values a member can hold, and the keys that name one — a computed `[expr]`
+ * key names nothing static, so its member's code stays with the owner.
+ * Mirrored in the kernel (tsjs/extractors.rs).
+ */
+const OBJECT_MEMBER_FUNCTION_TYPES: ReadonlySet<string> = new Set(['arrow_function', 'function_expression', 'generator_function']);
+const STATIC_OBJECT_KEY_TYPES: ReadonlySet<string> = new Set(['property_identifier', 'string', 'number']);
+/**
+ * A named object literal's data members (#3408):
+ *
+ *     const SETTINGS = {
+ *       /** How long a session may sit idle. *\/
+ *       idleMinutes: 30,
+ *       flags: { /** Show the new billing page. *\/ billing: false },
+ *     };
+ *
+ * The owner's signature keeps the first 100 characters of its initializer, and
+ * that was the only text of the literal search could reach. A comment written
+ * above a member further down was in no node at all, so neither it nor the
+ * member it describes could be found.
+ *
+ * A data member with a comment of its own is a `field` node under its owner
+ * (`SETTINGS::idleMinutes`), with the comment as its docstring. A member that
+ * holds a nested literal gets one too when something under it does, so that a
+ * nested member keeps its whole path (`SETTINGS::flags::billing`).
+ *
+ * A node only for members with a comment. Giving every member of a long
+ * literal a node was measured: a project of a thousand files of plain settings
+ * grew to seventeen times its index and took three times as long to build.
+ *
+ * Every member is listed by name on the owner instead (`objectMembers`:
+ * search/object-member-names.ts), when the literal is longer than the owner's
+ * signature shows, and a search by name reads that list. Thirty bytes a member
+ * where a node is a thousand, so a member without a comment is found by its
+ * name too, and any member by a word of its name.
+ *
+ * A key has to read as a name (`timeoutMs`, `'timeout_ms'`; not `'en-US'` or
+ * `42`), and an array's rows are not followed. Function members are the
+ * owner's `function` nodes already (#2300). The resolver is never shown these
+ * nodes (resolution/object-members.ts), and a listed member is no node at all.
+ * Mirrored in the kernel (tsjs/extractors.rs extract_object_data_members).
+ */
+const OBJECT_LITERAL_WRAPPER_TYPES: ReadonlySet<string> = new Set(['as_expression', 'satisfies_expression', 'parenthesized_expression']);
+/** Nesting followed, as a bound on the recursion: no literal a person wrote is this deep. */
+const OBJECT_DATA_MEMBER_MAX_DEPTH = 32;
+const OBJECT_DATA_MEMBER_NAME = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+/** As much of a data member's value as its signature shows. */
+const OBJECT_DATA_MEMBER_VALUE_CHARS = 60;
+/** The words a value can be that no function and no object literal begins with (plainLeafMemberName). */
+const PLAIN_LEAF_WORDS = ['true', 'false', 'null'] as const;
+/** A space, a tab or a line break: what stands between a key, its colon and its value. Anything rarer is left to the tree. */
+function isPlainSpace(c: number): boolean {
+  return c === 32 || c === 9 || c === 10 || c === 13;
+}
+/**
+ * The members being listed for one owner: `line` is the last listed member's.
+ * `newline` is the first line break at or after `newlineFrom` (-1 for none),
+ * which is kept between members.
+ */
+interface ObjectMemberList {
+  names: string[];
+  lines: string[];
+  line: number;
+  newline: number;
+  newlineFrom: number;
+}
+/**
+ * Path roots that are the global object: `window.App = {…}` defines the global
+ * `App`. (`self` is the global only in a worker; in page code it is far more
+ * often `var self = this`, so `self.x = {…}` stays an ordinary path.)
+ */
+const HOST_GLOBAL_ROOTS: ReadonlySet<string> = new Set(['window', 'globalThis']);
+/**
+ * A single-file component, whose script blocks the TS/JS extractor reads under
+ * the component's own path: what a Vue script default-exports is the component
+ * (#3393). Mirrored in the kernel (tsjs/extractors.rs), which never sees one.
+ */
+const SFC_SCRIPT_HOST_FILE = /\.(?:vue|svelte|astro)$/i;
 /** The field of a `this.<field>.<method>()` receiver: public or ES private (#1496, #1987). */
 const THIS_FIELD_PROPERTY_TYPES = new Set(['property_identifier', 'private_property_identifier']);
 /** A Swift receiver that is a path of types, `API.PackageController.GetRoute` — two segments or more, each capitalized. */
 const SWIFT_TYPE_PATH_RECEIVER = /^(?!Self\.)[A-Z]\w*(?:\.[A-Z]\w*)+$/;
+/**
+ * Go builtins whose result the call writes the type of — `new(T)`, `make(T, …)`,
+ * `append(xs, …)` — and so no factory chain's head (#3237). Mirrored in the
+ * kernel's extract_call (go.rs).
+ */
+const GO_TYPED_BUILTINS: ReadonlySet<string> = new Set(['new', 'make', 'append']);
+/** tree-sitter-go nodes of a named type, one that can have methods: `Route`, `pkg.Route`, `List[int]`. */
+const GO_NAMED_TYPE_NODES: ReadonlySet<string> = new Set(['type_identifier', 'qualified_type', 'generic_type']);
+
+/**
+ * The named type a Go `new(T)` / `make(T, …)` call writes, without its
+ * whitespace (`new(pkg.Route)` → `pkg.Route`); null for any other type
+ * (`new(*T)`, `make([]T, n)`). Mirrored in the kernel's extract_call (go.rs).
+ */
+function goBuiltinNamedType(call: SyntaxNode, source: string): string | null {
+  const first = getChildByField(call, 'arguments')?.namedChild(0);
+  return first && GO_NAMED_TYPE_NODES.has(first.type) ? getNodeText(first, source).replace(/\s+/g, '') : null;
+}
+
+/**
+ * Swift wrappers that leave a call's target the same. tree-sitter-swift binds
+ * a prefix operator to the leftmost operand, so `!isReady()` parses as
+ * `(!isReady)()` and `!store.contains(x)` as `(!store).contains(x)`; and
+ * `try`/`await` (and Swift 6.2's `unsafe`) before a chain bind to the part
+ * before its last call, so `try! A().b()` parses as `(try! A()).b()`. An
+ * implicit member's leading `.` (`.success(x)`) is part of the name, not a
+ * wrapper. Mirrored in the kernel's swift.rs.
+ */
+function isSwiftCallWrapper(node: SyntaxNode, source: string): boolean {
+  if (node.type === 'try_expression' || node.type === 'await_expression' || node.type === 'unsafe_expression') return true;
+  return node.type === 'prefix_expression' && !getNodeText(node, source).startsWith('.');
+}
+
+/** The operand a {@link isSwiftCallWrapper} wraps. */
+function swiftWrappedOperand(node: SyntaxNode): SyntaxNode | null {
+  return getChildByField(node, node.type === 'prefix_expression' ? 'target' : 'expr');
+}
+
+/** Strip {@link isSwiftCallWrapper} wrappers off a Swift callee or receiver. */
+function peelSwiftCallWrappers(node: SyntaxNode, source: string): SyntaxNode {
+  let cur = node;
+  while (isSwiftCallWrapper(cur, source)) {
+    const inner = swiftWrappedOperand(cur);
+    if (!inner) break;
+    cur = inner;
+  }
+  return cur;
+}
+
+/**
+ * A Rust callee path without its turbofish type arguments: `Vec::<u8>::new`
+ * calls `Vec::new`, `Store::with_capacity::<u8>` calls `Store::with_capacity`.
+ * The arguments' brackets nest (`::<Vec<u8>>`), and the `>` of a `->` is no
+ * closing one (`::<fn() -> u8>`). Mirrored in the kernel's strip_turbofish
+ * (rustlang.rs): both emit the same bytes.
+ */
+function stripRustTurbofish(text: string): string {
+  if (!text.includes('::<')) return text;
+  let out = '';
+  for (let i = 0; i < text.length; i++) {
+    if (text.startsWith('::<', i)) {
+      let depth = 0;
+      let j = i + 2;
+      for (; j < text.length; j++) {
+        const c = text[j];
+        if (c === '<') depth++;
+        else if (c === '>' && text[j - 1] !== '-' && --depth === 0) break;
+      }
+      i = j;
+      continue;
+    }
+    out += text[i];
+  }
+  return out;
+}
+
+/** The most links a Rust receiver chain is kept with (rustReceiverChain). */
+const RUST_RECEIVER_CHAIN_MAX_LINKS = 16;
+
+/**
+ * The receiver chain a Rust method call is written on, when it is fields and
+ * method calls on `self` or on a name: `self.services.store`, `self.store()`,
+ * `vis.map`, `self.0`, `x.get::<u8>(1)` — each field by its name or index,
+ * each call as `name()`, its arguments and turbofish dropped. Null for any
+ * other receiver (a path's call, a literal, parentheses, `?`, `.await`, an
+ * index, a macro), and past RUST_RECEIVER_CHAIN_MAX_LINKS links, which keep
+ * the bare method name. Mirrored in the kernel's receiver_chain
+ * (rustlang.rs): both emit the same bytes.
+ */
+function rustReceiverChain(node: SyntaxNode, source: string): string | null {
+  const links: string[] = [];
+  let cur: SyntaxNode | null = node;
+  while (cur && links.length <= RUST_RECEIVER_CHAIN_MAX_LINKS) {
+    if (cur.type === 'self' || cur.type === 'identifier') {
+      const root = getNodeText(cur, source);
+      if (links.length === 0 || !/^[A-Za-z_]\w*$/.test(root)) return null;
+      return [root, ...links.reverse()].join('.');
+    }
+    let fieldOf: SyntaxNode | null = cur;
+    let call = false;
+    if (cur.type === 'call_expression') {
+      fieldOf = getChildByField(cur, 'function');
+      if (fieldOf?.type === 'generic_function') fieldOf = getChildByField(fieldOf, 'function');
+      call = true;
+    }
+    if (fieldOf?.type !== 'field_expression') return null;
+    const field = getChildByField(fieldOf, 'field');
+    const name = field ? getNodeText(field, source) : '';
+    if (call ? !/^[A-Za-z_]\w*$/.test(name) : !/^(?:[A-Za-z_]\w*|\d+)$/.test(name)) return null;
+    links.push(call ? `${name}()` : name);
+    cur = getChildByField(fieldOf, 'value');
+  }
+  return null;
+}
+
+/**
+ * A Swift receiver's text from its innermost wrapped operand on: the wrappers
+ * sit on the chain's left edge, so `!Settings.Defaults` reads
+ * `Settings.Defaults` and `try! Foo.make().bar` reads `Foo.make().bar`.
+ */
+function swiftUnwrappedText(node: SyntaxNode, source: string): string {
+  let start = node.startIndex;
+  let cur: SyntaxNode | null = node;
+  while (cur) {
+    if (isSwiftCallWrapper(cur, source)) {
+      cur = swiftWrappedOperand(cur);
+      if (cur) start = cur.startIndex;
+    } else if (cur.type === 'navigation_expression' || cur.type === 'call_expression') {
+      cur = cur.namedChild(0);
+    } else {
+      break;
+    }
+  }
+  return source.substring(start, node.endIndex);
+}
 
 /**
  * Identifier-rooted member chains have no inferred property type (#1566),
@@ -440,6 +737,25 @@ const TS_JS_TRANSPARENT_RECEIVER_TYPES = new Set([
 ]);
 
 /**
+ * tree-sitter-typescript parses `await f<T>(x)` as a call whose callee is
+ * `await f` (#2586), and a prefix operator over a generic call the same way:
+ * `!settings.get<boolean>('X')`, `void apiRequest<T>()`, `typeof load<T>()`.
+ * The call is to `f`. Peels every `await` and prefix operator, skipping a
+ * comment written after an `await`. Mirrored in the kernel (tsjs/extractors.rs).
+ */
+function peelTsPrefixedCallee(node: SyntaxNode): SyntaxNode {
+  let cur = node;
+  while (cur.type === 'await_expression' || cur.type === 'unary_expression') {
+    const inner = cur.type === 'unary_expression'
+      ? getChildByField(cur, 'argument')
+      : cur.namedChildren.find((c: SyntaxNode) => c.type !== 'comment');
+    if (!inner) break;
+    cur = inner;
+  }
+  return cur;
+}
+
+/**
  * Strip {@link TS_JS_TRANSPARENT_RECEIVER_TYPES} wrappers off a receiver.
  * tree-sitter-typescript parses `a && b!.c()` as `(a && b)!.c()`; the `!`
  * belongs to the right operand, so a non-null over a binary expression peels
@@ -461,22 +777,83 @@ function peelTsJsReceiver(node: SyntaxNode): SyntaxNode {
 }
 
 /**
+ * The name a TS/JS call's callee writes when it is no member access, past the
+ * wrappers that keep it the same callee — `(fn)()`, `fn!()`, `(fn as F)()`,
+ * `await f<T>()`, the type arguments of a tagged template's tag
+ * (`css<Props>\`…\``) — or null when it names nothing: a call (`connect(map)
+ * (View)`, `create<T>()(…)`, `breakpoint('tablet')\`…\``), a function (an
+ * IIFE), a subscript (`handlers[type]()`), `(0, fn)()`. Its text used to be
+ * the reference's name, an IIFE's whole body among them, which no symbol is.
+ * A dotted chain in parentheses keeps its text, `(a.b)()` → `a.b`, as the
+ * parenthesized-callee normalization in extractCall reads it. `at` is where the
+ * name starts, which is where the reference sits, as a plain `fn()` call's does:
+ * scope checks read the name there (a parameter `fn` shadows a namesake).
+ */
+function tsJsCalleeName(func: SyntaxNode, source: string): { name: string; at: SyntaxNode } | null {
+  let cur = peelTsJsReceiver(func);
+  while (cur.type === 'instantiation_expression') {
+    const inner = getChildByField(cur, 'function') ?? cur.namedChild(0);
+    if (!inner) return null;
+    cur = peelTsJsReceiver(inner);
+  }
+  if (cur.type === 'identifier' || cur.type === 'super' || cur.type === 'import') return { name: getNodeText(cur, source), at: cur };
+  if (cur.type !== 'member_expression') return null;
+  const chain = getNodeText(cur, source).replace(/\s+/g, '');
+  return /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+$/.test(chain) ? { name: chain, at: cur } : null;
+}
+
+/**
+ * The name a JS/TS string literal spells when it is a plain identifier: `'svc'`
+ * or `"getItems"` → the text between the quotes. Null for anything else,
+ * including a string with an escape or a character no identifier can hold.
+ * Mirrored in the kernel's quoted_identifier.
+ */
+function quotedIdentifier(node: SyntaxNode | null, source: string): string | null {
+  if (node?.type !== 'string') return null;
+  return /^(['"])([A-Za-z_$][\w$]*)\1$/.exec(getNodeText(node, source))?.[2] ?? null;
+}
+
+/**
+ * A TS/JS receiver that subscripts the enclosing class's object: an element
+ * of a field, `this.<field>[k]` → `this.<field>[]`, or a field named by a
+ * string key, `this['svc']` → `this.svc`. Null for any other subscript.
+ * Mirrored in the kernel's this_subscript_of.
+ */
+function tsThisSubscriptReceiver(node: SyntaxNode, source: string): string | null {
+  if (node.type !== 'subscript_expression') return null;
+  const objectNode = getChildByField(node, 'object');
+  if (!objectNode) return null;
+  const object = peelTsJsReceiver(objectNode);
+  if (object.type === 'this') {
+    const key = quotedIdentifier(getChildByField(node, 'index'), source);
+    return key ? `this.${key}` : null;
+  }
+  if (object.type !== 'member_expression' || getChildByField(object, 'object')?.type !== 'this') return null;
+  const property = getChildByField(object, 'property');
+  if (!property || !THIS_FIELD_PROPERTY_TYPES.has(property.type)) return null;
+  return `this.${getNodeText(property, source)}[]`;
+}
+
+/**
  * Whether a TS/JS receiver still collapses to the bare method name: `this` /
- * `super` (the resolver reads the owner off the enclosing class), a member
+ * `super` (the resolver reads the owner off the enclosing class) and a member
  * chain rooted at either or at `window` (the project-global escape of
- * {@link isUnresolvedTsJsChain}), and `new C()` (its class is written at the
- * call).
+ * {@link isUnresolvedTsJsChain}). `new C().m()` has its own encoding. A
+ * subscript anywhere in the chain does not: the resolver cannot read the
+ * receiver back from it, so the bare name would exact-match any project
+ * method of that name. (An element of a this-field is typed instead, see
+ * {@link tsThisSubscriptReceiver}.)
  */
 function keepsBareTsJsReceiver(node: SyntaxNode, source: string): boolean {
   let cur: SyntaxNode | null = node;
   while (cur && TS_JS_CHAIN_RECEIVER_TYPES.has(cur.type)) {
+    if (cur.type === 'subscript_expression') return false;
     const object = getChildByField(cur, 'object');
     cur = object ? peelTsJsReceiver(object) : null;
   }
   if (!cur) return false;
   if (cur.type === 'this' || cur.type === 'super') return true;
-  if (cur.type === 'identifier') return getNodeText(cur, source) === 'window';
-  return cur === node && cur.type === 'new_expression';
+  return cur.type === 'identifier' && getNodeText(cur, source) === 'window';
 }
 
 /**
@@ -485,6 +862,62 @@ function keepsBareTsJsReceiver(node: SyntaxNode, source: string): boolean {
  * node named by the declarator — see `reactHookBoundName`.
  */
 const REACT_HANDLER_HOOKS = /^(?:React\.)?use(?:Callback|EffectEvent|Event)$/;
+
+/** Bare Pascal names that are never a project routine's call (#2514), lowercased. */
+const PASCAL_NOT_ROUTINES: ReadonlySet<string> = new Set(['self', 'result', 'true', 'false', 'nil', 'exit', 'break', 'continue']);
+
+/** A routine header of the Pascal source text, for a broken tree's regions (#2514). */
+interface PascalTextRoutine {
+  line: number;
+  classQn: string | null;
+  routine: string | null;
+  locals: Map<string, string | null>;
+}
+
+/**
+ * How a Pascal name written without parentheses may run a routine (#2514):
+ * as a statement (`call`), for its value (`read`), as an event's method
+ * (`ref`), or as a receiver or an indexed value (`recv`). See
+ * resolution/pascal-scope.
+ */
+type PascalNameMode = 'call' | 'read' | 'ref' | 'recv';
+
+/**
+ * The declared type a Pascal local takes when it is written out as a routine
+ * type (`procedure of object`, `reference to function: Integer`), which no
+ * class stands for: a method given to it is a method pointer (#2550). The
+ * source text reads the same word off such a declaration.
+ */
+const PASCAL_ROUTINE_TYPE = 'procedure';
+
+/** A routine header in Pascal source text, its indentation and its dotted name captured (#2514). */
+const PASCAL_TEXT_HEADER = /^(\s*)(?:class\s+)?(?:procedure|function|constructor|destructor|operator)\s+([A-Za-z_]\w*(?:<[^>]*>)?(?:\.[A-Za-z_]\w*(?:<[^>]*>)?)*)/i;
+
+/**
+ * Names Delphi's conventions give to data, never to a routine: a field
+ * (`FCount`), a type (`TList`, `EAbort`), a constant (`MAX_PATH`, `CRLF`).
+ * A C library's functions keep their own case (`ERR_get_error`).
+ */
+const PASCAL_DATA_NAME = /^(?:F[A-Z][a-z]|[TE][A-Z][a-z]|[A-Z][A-Z0-9_]*$)/;
+
+const PASCAL_ROUTINE_KEYWORDS = new Set(['kProcedure', 'kFunction', 'kConstructor', 'kDestructor', 'kOperator']);
+
+/** Type names an implementation header may write for the type its declaration names otherwise. */
+const PASCAL_TYPE_SYNONYMS = new Map([['longint', 'integer'], ['longword', 'cardinal'], ['dword', 'cardinal']]);
+
+/** A Pascal routine's declaration, as an implementation header is matched to it (#3453). */
+interface PascalRoutineCandidate {
+  node: Node;
+  /** One `modifier:type` per parameter: what tells overloads apart, with the result type. */
+  params: string[];
+  signature: string;
+  /** The result type a function or an operator declares; '' for a procedure. */
+  result: string;
+  implemented: boolean;
+  overloaded: boolean;
+  /** The implementation the node was located at. */
+  body?: SyntaxNode;
+}
 
 export class TreeSitterExtractor {
   /**
@@ -496,7 +929,15 @@ export class TreeSitterExtractor {
    * same symbol, and the column holds free text (#1905).
    */
   private docstringFor(node: SyntaxNode): string | undefined {
-    const preceding = getPrecedingDocstring(node, this.source);
+    const anchor = this.extractor?.getDeclarationWrapper?.(node) ?? node;
+    const preceding = getPrecedingDocstring(
+      anchor,
+      this.source,
+      this.extractor?.docstringStepOverTypes,
+      this.extractor?.docstringSkipsTrailingComments,
+      this.extractor?.docstringSkipsDetachedComments,
+      this.extractor?.docstringSkipsDirectives
+    );
     const body = this.extractor?.getBodyDocstring?.(node, this.source);
     if (preceding && body) return `${preceding}\n\n${body}`;
     return body || preceding;
@@ -507,19 +948,28 @@ export class TreeSitterExtractor {
   private source: string;
   private tree: Tree | null = null;
   private nodes: Node[] = [];
+  /**
+   * The file's nodes by id, the first of an id as `nodes.find` finds it. A
+   * member's qualified name is built from the ids on the stack above it, and
+   * each was looked for among all the nodes extracted so far: a file of
+   * fourteen thousand small classes went through them for every member.
+   */
+  private nodesById = new Map<string, Node>();
   private nodeIds = new NodeIdAllocator();
   private edges: Edge[] = [];
   private unresolvedReferences: UnresolvedReference[] = [];
   // Value-reference edges (default ON; set CODEGRAPH_VALUE_REFS=0 to disable; see flushValueRefs).
   // Same-file reads of file-scope const/var symbols → `references` edges so impact analysis catches
   // value consumers ("change this constant/table, affect its readers").
-  private static readonly VALUE_REF_LANGS = new Set<string>(['typescript', 'javascript', 'tsx', 'arkts', 'go', 'python', 'rust', 'ruby', 'c', 'java', 'csharp', 'php', 'scala', 'kotlin', 'swift', 'dart', 'pascal']);
+  private static readonly VALUE_REF_LANGS = new Set<string>(['typescript', 'javascript', 'tsx', 'jsx', 'arkts', 'go', 'python', 'rust', 'ruby', 'c', 'java', 'csharp', 'php', 'scala', 'kotlin', 'swift', 'dart', 'pascal']);
   private static readonly MAX_VALUE_REF_NODES = 20_000;
   private readonly valueRefsEnabled = process.env.CODEGRAPH_VALUE_REFS !== '0';
   private fileScopeValues = new Map<string, string>();
   private fileScopeValueCounts = new Map<string, number>(); // file-scope nodes per name (conditional-def detection)
   private valueRefScopes: Array<{ id: string; node: SyntaxNode; name: string }> = [];
   private errors: ExtractionError[] = [];
+  // Import nodes made for `export … from` statements: no symbols of the file's own.
+  private reExportImports = 0;
   private extractor: LanguageExtractor | null = null;
   private nodeStack: string[] = []; // Stack of parent node IDs
   // C/C++ enclosing `namespace ns { … }` names, prepended to every contained
@@ -528,6 +978,24 @@ export class TreeSitterExtractor {
   // files, and a node per block would flood search with same-named symbols
   // (the #1093 crowd-out failure mode). Always empty outside C/C++.
   private namespacePrefix: string[] = [];
+  // A C++ file whose tree has errors is walked in the scopes its braces
+  // open (see visitInCppBraceScope): the scan of them, null for every other
+  // file, and the class-like nodes extracted so far by the braces of their
+  // bodies.
+  private cppBraceScopes: CppBraceScopes | null = null;
+  private cppClassScopes = new NestedIntervals<string>();
+  private cppClassScopeIds = new Set<string>();
+  // C, C++ and Objective-C: whether a class, struct, union or enum defined in
+  // the type of a declaration outside any body is walked (see visitNode). Not
+  // in a C++ file whose tree has errors and whose braces don't balance: error
+  // recovery can close a namespace or a class at the wrong `}`, or run a class
+  // past its own, and with no brace scopes to correct it the walked class
+  // would land in the wrong scope. C and Objective-C files take the walk even
+  // with errors: neither grammar has a namespace or a class written as a type
+  // (an @interface or @implementation is not one), and a struct, union or
+  // enum body holds fields and enumerators, not functions. Most Objective-C
+  // trees have errors; a macro such as `NS_ASSUME_NONNULL_BEGIN` is enough.
+  private walkDeclaredTypes = false;
   // C++ local function-pointer bindings, per enclosing symbol:
   // `auto kernel = &flash_fwd_kernel<…>;` recorded as callerId → kernel →
   // {flash_fwd_kernel}, so a later `kernel<<<grid, block>>>(params)` (or plain
@@ -536,24 +1004,82 @@ export class TreeSitterExtractor {
   // each assigned target is a genuine possible callee. Same-body locality is
   // the precision guard (the #932 table-dispatch philosophy scoped to locals).
   private cppLocalFnPtrs = new Map<string, Map<string, Set<string>>>();
-  private methodIndex: Map<string, string> | null = null; // lookup key → node ID for Pascal defProc lookup
+  private pascalRoutineIndex = new Map<string, PascalRoutineCandidate[]>();
+  // Paren-less Pascal names (#2514): the names each routine or anonymous
+  // method being walked declares itself (innermost last), the class the
+  // routine belongs to, how many `with` bodies the walk is inside (a bare name
+  // there may be the `with` object's), and per class the names its own data
+  // and the unit's data take (lowercased).
+  private pascalScopes: Array<{
+    locals: Map<string, string | null>;
+    classQn: string | null;
+    routine: string | null;
+    /** The line of the routine's header (0: none), for a broken tree's regions. */
+    startLine: number;
+  }> = [];
+  /** The routine headers of the source text, by line, for a broken tree's regions (#2514). */
+  private pascalTextRoutines: PascalTextRoutine[] | null = null;
+  private pascalSourceLines: string[] | null = null;
+  /** The names a later statement of the file exports, read on first use (see isExportedLater). */
+  private laterExports: Set<string> | null = null;
+  private pascalWithDepth = 0;
+  private pascalDataNameSets = new Map<string, Set<string>>();
+  /** Bare names read in an expression, kept until the file shows which are variables (#2514). */
+  private pascalReads: Array<{ ref: UnresolvedReference; scope: string; name: string }> = [];
+  /** Per routine class (`''`: none), the names the file assigns to or passes to `Inc`/`Dec`. */
+  private pascalAssigned = new Map<string, Set<string>>();
   // Function-as-value capture (#756): per-language spec + candidates collected
   // during the walk, gated & flushed into unresolvedReferences at end-of-file
   // (see flushFnRefCandidates).
   private fnRefSpec: FnRefSpec | undefined;
-  private fnRefCandidates: Array<FnRefCandidate & { fromNodeId: string }> = [];
+  // A Go candidate also keeps the value container it came from: the flush
+  // reads its scope from there when the function shadows the name (#2596).
+  private fnRefCandidates: Array<FnRefCandidate & { fromNodeId: string; goNode?: SyntaxNode }> = [];
+  /** The Rust macros this file declares to take Rust code (rustDeclaredExpressionMacros); null until a macro is met. */
+  private rustDeclaredMacros: ReadonlySet<string> | null = null;
+  /**
+   * Function values read from Rust macro tokens (#3484). They join
+   * fnRefCandidates behind the syntax tree's own at the flush, which keeps
+   * one reference per function and name: a value plain code writes stays
+   * the one kept, where it was, whatever a macro before it names.
+   */
+  private rustMacroFnRefCandidates: Array<FnRefCandidate & { fromNodeId: string }> = [];
   // Memoized "is this a Vue store file" verdict (per-extractor = per-file).
   private vueStoreFile: boolean | null = null;
+  // An object literal hung on a path (`window.App = {…}`, `ns.mod = {…}`) is
+  // named by the path's last link but qualified by the whole path, which its
+  // members are then qualified under (see buildQualifiedName, #2300).
+  private objectPathOwners = new Map<string, string>();
+  // The functions and classes each scope declares, by `${scope id}\0${name}`:
+  // what a `Ctor.prototype.m = function () {…}` or `Ctor.m = function () {…}`
+  // written in that scope hangs its method on (#2966). TS/JS only.
+  private scopeDeclarations = new Map<string, Node>();
+  // The function of a `module.exports = {…}` member being extracted: the
+  // module exports it, as it does an `exports.x = function` (#2966, #1675).
+  private exportedMemberFn: number | null = null;
+  // Memoized ownsObjectLiterals verdict (per-extractor = per-file).
+  private ownsObjects: boolean | null = null;
+  // The members a file lists for the values no declaration holds (extractModuleValueMembers).
+  private fileMemberList: ObjectMemberList | null = null;
+  // Where a comment could begin in the source, in order: commentMarks().
+  private commentMarkOffsets: Int32Array | null = null;
   // Source already went through the extractor's preParse at the kernel route
   // point (this instance is the wasm fallback for a kernel-deferred file) —
   // don't blank it a second time.
   private sourceIsPreParsed = false;
+  // The source as the file has it, kept when preParse changed it (by this
+  // instance, or at the kernel route point for a deferred file), for an
+  // extractor whose signatures read it (`signatureAsWritten`) or whose
+  // re-exports keep their statements as written (`reExportAsWritten`).
+  private sourceAsWritten: string | null = null;
+  // Memoized reExportAsWritten verdict (per-extractor = per-file).
+  private reExportsAsWritten: boolean | null = null;
 
   constructor(
     filePath: string,
     source: string,
     language?: Language,
-    options?: { sourceIsPreParsed?: boolean }
+    options?: { sourceIsPreParsed?: boolean; sourceAsWritten?: string }
   ) {
     this.filePath = filePath;
     this.source = source;
@@ -561,6 +1087,25 @@ export class TreeSitterExtractor {
     this.extractor = EXTRACTORS[this.language] || null;
     this.fnRefSpec = FN_REF_SPECS[this.language];
     this.sourceIsPreParsed = options?.sourceIsPreParsed === true;
+    if (options?.sourceAsWritten !== undefined && options.sourceAsWritten !== source) {
+      this.sourceAsWritten = options.sourceAsWritten;
+    }
+  }
+
+  /** The text `getSignature` reads: the source as written when the extractor asks for it. */
+  private get signatureSource(): string {
+    return this.extractor?.signatureAsWritten && this.sourceAsWritten !== null ? this.sourceAsWritten : this.source;
+  }
+
+  /**
+   * The text an import node reads its statement from: for a re-export, the
+   * source as written when the extractor asks (`reExportAsWritten`), so
+   * `export type * from './x'` keeps its `type` (#2474).
+   */
+  private importSource(node: SyntaxNode): string {
+    if (node.type !== 'export_statement' || this.sourceAsWritten === null) return this.source;
+    this.reExportsAsWritten ??= this.extractor?.reExportAsWritten?.(this.sourceAsWritten) === true;
+    return this.reExportsAsWritten ? this.sourceAsWritten : this.source;
   }
 
   /**
@@ -611,13 +1156,38 @@ export class TreeSitterExtractor {
       // this.source so downstream getNodeText reads the same bytes the parser
       // saw (identical outside the blanked directive lines). Skipped when the
       // kernel route point already applied it (sourceIsPreParsed).
-      if (this.extractor?.preParse && !this.sourceIsPreParsed) {
-        this.source = this.extractor.preParse(this.source, this.filePath);
+      //
+      // An extractor that reads as written (`readAsWritten`) gives the
+      // grammar its preParse output and keeps this.source the file's own:
+      // its preParse writes stand-ins, which nothing read from the tree may
+      // be (#3498).
+      let parsed = this.source;
+      if (this.extractor?.readAsWritten) {
+        if (this.sourceIsPreParsed) {
+          if (this.sourceAsWritten !== null) this.source = this.sourceAsWritten;
+        } else if (this.extractor.preParse) {
+          parsed = this.extractor.preParse(this.source, this.filePath);
+        }
+        this.sourceAsWritten = null;
+      } else if (this.extractor?.preParse && !this.sourceIsPreParsed) {
+        const preParsed = this.extractor.preParse(this.source, this.filePath);
+        if (preParsed !== this.source) this.sourceAsWritten = this.source;
+        this.source = preParsed;
+        parsed = preParsed;
       }
-      this.tree = parser.parse(this.source) ?? null;
+      // Within the file's budget: a parse that never ends (#3274) is cancelled.
+      const budgetMs = indexParseBudgetMs(parsed.length);
+      this.tree = parseWithinBudget(parser, parsed, budgetMs);
       if (!this.tree) {
-        throw new Error('Parser returned null tree');
+        throw new ParseTimeoutError(budgetMs);
       }
+      if (this.language === 'cpp' && this.tree.rootNode.hasError) {
+        this.cppBraceScopes = scanCppBraceScopes(this.source);
+      }
+      this.walkDeclaredTypes =
+        this.language === 'c' ||
+        this.language === 'objc' ||
+        (this.language === 'cpp' && (!this.tree.rootNode.hasError || this.cppBraceScopes !== null));
 
       // Create file node representing the source file
       const fileNode: Node = {
@@ -637,6 +1207,7 @@ export class TreeSitterExtractor {
       const fileDocstring = this.extractor?.getBodyDocstring?.(this.tree.rootNode, this.source);
       if (fileDocstring) fileNode.docstring = fileDocstring;
       this.nodes.push(fileNode);
+      if (!this.nodesById.has(fileNode.id)) this.nodesById.set(fileNode.id, fileNode);
 
       // Push file node onto stack so top-level declarations get contains edges
       this.nodeStack.push(fileNode.id);
@@ -654,16 +1225,22 @@ export class TreeSitterExtractor {
       // nodes and import refs are complete and the file node is still pushed.
       this.flushFnRefCandidates();
       this.flushValueRefs();
+      if (this.fileMemberList && this.fileMemberList.names.length > 0) {
+        fileNode.objectMembers = { names: this.fileMemberList.names.join(' '), lines: this.fileMemberList.lines.join(' ') };
+      }
+      this.flushPascalReads();
 
       if (packageNodeId) this.nodeStack.pop();
       this.nodeStack.pop();
 
       // A CommonJS `require('./x')` is a file import, like ESM's `import`. The
       // kernel reads the same (kernel/index.ts and the parse worker's transport).
-      this.unresolvedReferences.push(...commonJsRequireRefs(this.filePath, this.source, this.language));
+      pushAll(this.unresolvedReferences, commonJsRequireRefs(this.filePath, this.source, this.language));
 
       // hasError is routine for several grammars; warn only when no symbols survived.
-      const symbolCount = this.nodes.filter((n) => n.kind !== 'file').length;
+      // (A re-export's import of its module is none: a barrel whose other lines
+      // failed to parse has lost what it passes on.)
+      const symbolCount = this.nodes.filter((n) => n.kind !== 'file').length - this.reExportImports;
       if (this.tree?.rootNode.hasError && symbolCount === 0) {
         this.errors.push({
           message:
@@ -684,7 +1261,7 @@ export class TreeSitterExtractor {
       }
 
       this.errors.push({
-        message: `Parse error: ${msg}`,
+        message: error instanceof ParseTimeoutError ? msg : `Parse error: ${msg}`,
         filePath: this.filePath,
         severity: 'error',
         code: 'parse_error',
@@ -698,6 +1275,7 @@ export class TreeSitterExtractor {
       }
       // Release source string to reduce GC pressure
       this.source = '';
+      this.sourceAsWritten = null;
     }
 
     return {
@@ -722,8 +1300,9 @@ export class TreeSitterExtractor {
     if (!rule || this.nodeStack.length === 0) return;
     const fromNodeId = this.nodeStack[this.nodeStack.length - 1];
     if (!fromNodeId) return;
+    const goNode = this.language === 'go' ? node : undefined;
     for (const cand of captureFnRefCandidates(node, rule, spec, this.source)) {
-      this.fnRefCandidates.push({ ...cand, fromNodeId });
+      this.fnRefCandidates.push({ ...cand, fromNodeId, goNode });
     }
   }
 
@@ -733,8 +1312,10 @@ export class TreeSitterExtractor {
    * nested function definitions: their bodies are walked — and their
    * candidates attributed — by extractFunction's own body walk.
    */
-  private scanFnRefSubtree(node: SyntaxNode, depth: number): void {
+  private scanFnRefSubtree(node: SyntaxNode, depth: number, walked?: ReadonlySet<number>): void {
     if (!this.fnRefSpec || depth > 12) return;
+    // Subtrees the body walker has already been through.
+    if (walked?.has(node.id)) return;
     const nodeType = node.type;
     if (depth > 0 && (
       this.extractor?.functionTypes.includes(nodeType) ||
@@ -747,9 +1328,8 @@ export class TreeSitterExtractor {
       return;
     }
     this.maybeCaptureFnRefs(node, nodeType);
-    for (let i = 0; i < node.namedChildCount; i++) {
-      const child = node.namedChild(i);
-      if (child) this.scanFnRefSubtree(child, depth + 1);
+    for (const child of node.namedChildren) {
+      if (child) this.scanFnRefSubtree(child, depth + 1, walked);
     }
   }
 
@@ -771,6 +1351,10 @@ export class TreeSitterExtractor {
    * callback + same-file ops struct) — is.
    */
   private flushFnRefCandidates(): void {
+    if (this.rustMacroFnRefCandidates.length > 0) {
+      pushAll(this.fnRefCandidates, this.rustMacroFnRefCandidates);
+      this.rustMacroFnRefCandidates = [];
+    }
     if (this.fnRefCandidates.length === 0) return;
     const candidates = this.fnRefCandidates;
     this.fnRefCandidates = [];
@@ -816,7 +1400,7 @@ export class TreeSitterExtractor {
 
     const ungated = this.fnRefSpec?.ungatedModes;
     const addressOfOnly = this.fnRefSpec?.addressOfOnly === true;
-    const seen = new Set<string>();
+    const survivors: typeof candidates = [];
     for (const c of candidates) {
       const atFileScope = c.fromNodeId.startsWith('file:');
       // C++ (addressOfOnly): a BARE identifier qualifies only inside a
@@ -838,7 +1422,8 @@ export class TreeSitterExtractor {
       //    strictly class-scoped (own members or the validated supertype
       //    pass), so nothing fuzzy can leak.
       //  - `Scope::member` (C++ member-pointers, Java/Kotlin type-qualified
-      //    method refs, PHP `'Cls::m'`): ALWAYS flush — the explicit-ref
+      //    method refs, PHP `'Cls::m'`, Rust paths, which resolve as the same
+      //    path's call does, gates included): ALWAYS flush — the explicit-ref
       //    syntax is self-selecting, the referenced type often needs NO
       //    import (Java/Kotlin same-package, Kotlin companions), and
       //    resolution is scope-suffix-anchored + unique-or-drop, so a
@@ -854,7 +1439,18 @@ export class TreeSitterExtractor {
           continue;
         }
       }
-      const key = `${c.fromNodeId}|${c.name}`;
+      survivors.push(c);
+    }
+
+    // One reference per function and name, at its first use. In Go, a
+    // function that binds the name itself gets one per scope instead (#2596):
+    // its first use may be the local, which resolution drops, while a later
+    // use in another scope is the package function.
+    const goScopes = this.language === 'go' ? goScopedFnRefScopes(survivors, this.source) : null;
+    const seen = new Set<string>();
+    for (const c of survivors) {
+      const scope = goScopes?.get(c);
+      const key = scope === undefined ? `${c.fromNodeId}|${c.name}` : `${c.fromNodeId}|${c.name}|${scope}`;
       if (seen.has(key)) continue;
       seen.add(key);
       this.unresolvedReferences.push({
@@ -870,9 +1466,10 @@ export class TreeSitterExtractor {
   /**
    * Record value-reference bookkeeping as nodes are created: file-scope const/var symbols with
    * distinctive names become reference targets; function/method/const/var symbols become reader
-   * scopes whose bodies flushValueRefs scans.
+   * scopes whose bodies flushValueRefs scans, and so do React wrapper components, whose
+   * declaration reads values as a constant's does (`${BaseMenuItemCSS}` in a styled template).
    */
-  private captureValueRefScope(kind: NodeKind, name: string, id: string, node: SyntaxNode): void {
+  private captureValueRefScope(kind: NodeKind, name: string, id: string, node: SyntaxNode, valueTarget = true): void {
     // Pascal targets `constant` only: its extractor emits function PARAMETERS
     // (`Dest: TBufferWriter`) and class fields (`declField`) as `variable` at the
     // enclosing scope, which would otherwise become noisy targets (a param name
@@ -881,7 +1478,7 @@ export class TreeSitterExtractor {
     // `var` globals are the rare cost; the parameter/field noise dominates.)
     const targetKindOk =
       this.language === 'pascal' ? kind === 'constant' : kind === 'constant' || kind === 'variable';
-    if (targetKindOk && name.length >= 3 && /[A-Z_]/.test(name)) {
+    if (valueTarget && targetKindOk && name.length >= 3 && /[A-Z_]/.test(name)) {
       const parentId = this.nodeStack[this.nodeStack.length - 1];
       // file-scope OR class/module/struct/enum-scope constants are targets.
       // Class/module scope matters for languages (Ruby) that keep nearly all
@@ -901,7 +1498,7 @@ export class TreeSitterExtractor {
         this.fileScopeValueCounts.set(name, (this.fileScopeValueCounts.get(name) ?? 0) + 1);
       }
     }
-    if (kind === 'function' || kind === 'method' || kind === 'constant' || kind === 'variable') {
+    if (kind === 'function' || kind === 'method' || kind === 'constant' || kind === 'variable' || kind === 'component') {
       this.valueRefScopes.push({ id, node, name });
     }
   }
@@ -1008,8 +1605,8 @@ export class TreeSitterExtractor {
             break;
           }
         }
-        for (const child of n.namedChildren) {
-          dstack.push(child);
+        for (const c of n.namedChildren) {
+          if (c) dstack.push(c);
         }
       }
       for (const [nm, c] of declCounts) if (c > (fileScopeCounts.get(nm) ?? 1)) targets.delete(nm);
@@ -1026,8 +1623,10 @@ export class TreeSitterExtractor {
       // live in the sibling. Pull it in. (A body as a next sibling of the scope
       // node is unique to Dart/Pascal among the value-ref languages — every other
       // grammar nests the body inside the function node — so this is inert
-      // elsewhere.)
-      const sib = scope.node.nextNamedSibling;
+      // elsewhere.) A Pascal routine nested in another is stored as its whole
+      // `defProc`, body included, and the `block` after it is the outer
+      // routine's body: its reads are not the nested routine's.
+      const sib = scope.node.type === 'defProc' ? null : scope.node.nextNamedSibling;
       if (sib && (sib.type === 'function_body' || sib.type === 'block')) stack.push(sib);
       let visited = 0;
       while (stack.length > 0 && visited < TreeSitterExtractor.MAX_VALUE_REF_NODES) {
@@ -1051,7 +1650,7 @@ export class TreeSitterExtractor {
           // Skip self and same-name targets: a symbol referencing a file-scope
           // sibling of its own name (the two halves of a conditional `try: X=…;
           // except: X=…`) is never a meaningful value read.
-          if (targetId && targetId !== scope.id && refName !== scope.name && !seen.has(targetId)) {
+          if (targetId && targetId !== scope.id && refName !== scope.name && !seen.has(targetId) && !this.isForeignJavaField(n, targetId)) {
             seen.add(targetId);
             this.edges.push({
               source: scope.id,
@@ -1061,17 +1660,93 @@ export class TreeSitterExtractor {
             });
           }
         }
-        for (const child of n.namedChildren) {
-          stack.push(child);
+        for (const c of n.namedChildren) {
+          if (c) stack.push(c);
         }
       }
     }
   }
 
   /**
+   * Whether a Java field read is another type's: `InferenceString.PARSER` reads
+   * that class's constant, not the `PARSER` of the file reading it. This file's
+   * own is read bare, through `this`, or through the class that declares it.
+   */
+  private isForeignJavaField(n: SyntaxNode, targetId: string): boolean {
+    if (this.language !== 'java' || n.parent?.type !== 'field_access') return false;
+    const access = n.parent;
+    const object = getChildByField(access, 'object');
+    if (!object || getChildByField(access, 'field')?.startIndex !== n.startIndex) return false;
+    const written = getNodeText(object, this.source);
+    const qualifier = written.slice(written.lastIndexOf('.') + 1).trim();
+    if (qualifier === 'this') return false;
+    const segments = this.nodesById.get(targetId)?.qualifiedName.split('::') ?? [];
+    return segments[segments.length - 2] !== qualifier;
+  }
+
+  /**
    * Visit a node and extract information
    */
   private visitNode(node: SyntaxNode): void {
+    if (this.cppBraceScopes) this.visitInCppBraceScope(node, this.cppBraceScopes);
+    else this.dispatchNode(node);
+  }
+
+  /**
+   * Walk a node of a C++ file whose tree has errors in the namespaces and
+   * classes its source braces put it in. That is where the tree put it unless
+   * error recovery closed a scope at the wrong `}` or ran one past its own —
+   * the rest of a class then parses as declarations of the namespace around
+   * it (rocksdb's `struct Opts`), and the rest of each namespace one level out
+   * (protobuf's `FieldDescriptor` at the top level). See cpp-brace-scopes.ts.
+   *
+   * The namespaces apply everywhere. The enclosing classes are set only at
+   * declaration level, where the stack above the file node holds nothing but
+   * class scopes; inside a function (a local class's members) the walk's own
+   * stack stands.
+   */
+  private visitInCppBraceScope(node: SyntaxNode, scopes: CppBraceScopes): void {
+    const at = node.startIndex;
+    const namespaces = this.namespacePrefix;
+    this.namespacePrefix = scopes.namespacesAt(at);
+    const stack = this.nodeStack;
+    let base = stack.length;
+    while (base > 1 && this.cppClassScopeIds.has(stack[base - 1]!)) base--;
+    let walked: string[] | null = null;
+    if (base === 1) {
+      const classes = this.cppClassScopes.at(at);
+      if (classes.length !== stack.length - base || classes.some((id, i) => stack[base + i] !== id)) {
+        walked = stack.splice(base);
+        stack.push(...classes);
+      }
+    }
+    this.dispatchNode(node);
+    if (walked) stack.splice(base, stack.length - base, ...walked);
+    this.namespacePrefix = namespaces;
+  }
+
+  /**
+   * The textual extent of a C++ class-like body while the file is walked in
+   * brace scopes: where the node ends (the `}` that closes its body) to pass
+   * to createNode, or null to keep the tree's.
+   */
+  private cppBodyEnd(body: SyntaxNode | null | undefined): Partial<Node> | null {
+    const close = body ? this.cppBraceScopes?.closeOf(body.startIndex) : undefined;
+    if (close === undefined) return null;
+    const end = this.cppBraceScopes!.positionOf(close + 1);
+    return { endLine: end.line, endColumn: end.column };
+  }
+
+  /** Open a class-like node's body as a scope for visitInCppBraceScope. */
+  private openCppClassScope(node: Node, body: SyntaxNode | null | undefined): void {
+    if (!body) return;
+    const close = this.cppBraceScopes?.closeOf(body.startIndex);
+    if (close !== undefined && this.cppClassScopes.add(body.startIndex, close, node.id)) {
+      this.cppClassScopeIds.add(node.id);
+    }
+  }
+
+  private dispatchNode(node: SyntaxNode): void {
     if (!this.extractor) return;
 
     const nodeType = node.type;
@@ -1085,8 +1760,9 @@ export class TreeSitterExtractor {
         // The hook consumed this subtree, so the walkers below never descend
         // into it — scan it for function-as-value candidates (#756). Scala's
         // hook handles val/var definitions (`val table = Seq(targetCb)`), for
-        // example. The scan is capture-only and halts at nested functions.
-        this.scanFnRefSubtree(node, 0);
+        // example. The scan is capture-only and halts at nested functions;
+        // an initializer the hook walked has captured its own.
+        this.scanFnRefSubtree(node, 0, ctx.walked ?? undefined);
         return;
       }
     }
@@ -1134,8 +1810,7 @@ export class TreeSitterExtractor {
       const nsName = nameNode ? getNodeText(nameNode, this.source) : '';
       if (nsName) {
         this.namespacePrefix.push(nsName);
-        for (let i = 0; i < node.namedChildCount; i++) {
-          const child = node.namedChild(i);
+        for (const child of node.namedChildren) {
           if (child) this.visitNode(child);
         }
         this.namespacePrefix.pop();
@@ -1154,13 +1829,12 @@ export class TreeSitterExtractor {
       const nsName = this.extractor.extractPackage?.(node, this.source);
       if (nsName) {
         const topId = this.nodeStack[this.nodeStack.length - 1];
-        const top = this.nodes.find((n) => n.id === topId);
+        const top = topId === undefined ? undefined : this.nodesById.get(topId);
         const outer = top?.kind === 'namespace' ? top : null;
         if (outer) this.nodeStack.pop();
         const ns = this.createNode('namespace', outer ? `${outer.name}.${nsName}` : nsName, node);
         if (ns) this.nodeStack.push(ns.id);
-        for (let i = 0; i < node.namedChildCount; i++) {
-          const child = node.namedChild(i);
+        for (const child of node.namedChildren) {
           if (child) this.visitNode(child);
         }
         if (ns) this.nodeStack.pop();
@@ -1174,6 +1848,10 @@ export class TreeSitterExtractor {
     // can never shadow or be shadowed by an extraction branch.
     this.maybeCaptureFnRefs(node, nodeType);
 
+    // `window.App = {…}` / `App.utils = {…}`: the object's functions are the
+    // path's members (#2300). Its whole subtree is handled there.
+    if (nodeType === 'assignment_expression' && this.extractAssignedObjectOwner(node, true)) return;
+
     // Check for function declarations
     // For Python/Ruby, function_definition inside a class should be treated as method
     if (this.extractor.functionTypes.includes(nodeType)) {
@@ -1186,8 +1864,14 @@ export class TreeSitterExtractor {
         skipChildren = true; // extractFunction visits children via visitFunctionBody
       }
     }
+    // A bodiless function that no implementation follows: a TypeScript
+    // `declare function`, a `.d.ts` file's own or its `declare module` body's.
+    else if (nodeType === 'function_signature' && this.extractor.isAmbientFunction?.(node, this.filePath)) {
+      this.extractFunction(node);
+      skipChildren = true;
+    }
     // Check for class declarations
-    else if (this.extractor.classTypes.includes(nodeType)) {
+    else if (this.isClassTypeNode(node, nodeType)) {
       // Some languages reuse class_declaration for structs/enums (e.g. Swift)
       const classification = this.extractor.classifyClassNode?.(node) ?? 'class';
       if (classification === 'struct') {
@@ -1240,9 +1924,12 @@ export class TreeSitterExtractor {
           this.nodeStack.pop();
         }
         // A field initializer can also register callbacks
-        // (`static handlers = { click: onClick }`) — scan it for
-        // function-as-value candidates (capture-only, halts at functions).
-        this.scanFnRefSubtree(node, 0);
+        // (`static handlers = { click: onClick }`). The walk above took those
+        // for the property, so the scan for function-as-value candidates
+        // (capture-only, halts at functions) skips the initializer it walked
+        // and covers the rest of the field: the class would keep a second
+        // reference to each function from the same spot.
+        this.scanFnRefSubtree(node, 0, propNode && valueNode ? new Set([valueNode.id]) : undefined);
         skipChildren = true;
       } else {
         this.extractMethod(node);
@@ -1270,27 +1957,41 @@ export class TreeSitterExtractor {
       skipChildren = true; // extractEnum visits body children
     }
     // Check for type alias declarations (e.g. `type X = ...` in TypeScript)
-    // For Go, type_spec wraps struct/interface definitions — resolveTypeAliasKind
-    // detects these and extractTypeAlias creates the correct node kind.
+    // For Go, type_spec (and type_alias, `type A = B`) wraps struct/interface
+    // definitions — resolveTypeAliasKind detects these and extractTypeAlias
+    // creates the correct node kind.
     else if (this.extractor.typeAliasTypes.includes(nodeType)) {
       skipChildren = this.extractTypeAlias(node);
     }
     // Check for class properties (e.g. C# property_declaration)
     else if (this.extractor.propertyTypes?.includes(nodeType) && this.isInsideClassLikeNode()) {
-      this.extractProperty(node);
-      // Property initializers aren't walked — scan for function-as-value
-      // candidates (#756): Scala `val table = Seq(targetCb)` in an object,
-      // Kotlin `val cb = ::handler` class properties.
-      this.scanFnRefSubtree(node, 0);
+      const propNode = this.extractProperty(node);
+      // The code a property runs is the property's: its calls,
+      // instantiations and reads attribute to it, as a method's do.
+      const bodies = propNode ? this.propertyBodies(node) : [];
+      if (propNode && bodies.length > 0) {
+        this.nodeStack.push(propNode.id);
+        const declaredType = getChildByField(node, 'type');
+        for (const body of bodies) {
+          this.extractTargetTypedNew(body, declaredType);
+          this.visitFunctionBody(body, propNode.id);
+        }
+        this.nodeStack.pop();
+      }
+      // Whatever the body walk didn't cover (a C# property's attributes, any
+      // other language's whole declaration) is scanned for function-as-value
+      // candidates (#756); the bodies captured their own.
+      this.scanFnRefSubtree(node, 0, new Set(bodies.map((b) => b.id)));
       skipChildren = true;
     }
     // Check for class fields (e.g. Java field_declaration, C# field_declaration)
     else if (this.extractor.fieldTypes?.includes(nodeType) && this.isInsideClassLikeNode()) {
-      this.extractField(node);
-      // Field initializers aren't walked — scan for function-as-value
-      // candidates (#756): Java `List<IntConsumer> table = List.of(Main::cb)`,
-      // C# `List<Action<int>> table = new() { TargetCb }`.
-      this.scanFnRefSubtree(node, 0);
+      const walked = this.extractField(node);
+      // Scan the declaration for function-as-value candidates (#756): Java
+      // `List<IntConsumer> table = List.of(Main::cb)`. A C# declarator
+      // extractField walked captured its own (`List<Action<int>> table =
+      // new() { TargetCb }` is the field's), so the scan skips it.
+      this.scanFnRefSubtree(node, 0, walked);
       skipChildren = true;
     }
     // Check for variable declarations (const, let, var, etc.)
@@ -1299,19 +2000,41 @@ export class TreeSitterExtractor {
     // languages) keep almost exclusively inside a class/module. A Ruby `CONST =
     // …` has a `constant`-typed LHS; other languages don't put one here, so this
     // is effectively Ruby-only and doesn't disturb their class-internal locals.
+    // An Objective-C declaration written in an `@implementation`
+    // (`static NSString *const kKey = @"…";`) is file-scope C, though it sits
+    // between `@implementation` and `@end`.
     else if (
       this.extractor.variableTypes.includes(nodeType) &&
-      (!this.isInsideClassLikeNode() || this.isClassScopeConstantAssignment(node))
+      (!this.isInsideClassLikeNode() ||
+        this.isClassScopeConstantAssignment(node) ||
+        (this.language === 'objc' && node.parent?.type === 'implementation_definition'))
     ) {
-      this.extractVariable(node);
-      // extractVariable doesn't walk every initializer shape (object literals
-      // are deliberately skipped; Python/Ruby don't walk at all), so scan the
-      // declaration subtree for function-as-value candidates — `const routes =
-      // { home: renderHome }`, `handlers = {"recv": target_cb}`. The scan halts
-      // at nested function definitions (their bodies are walked — and
-      // attributed — separately) and flush-time dedup absorbs any overlap with
-      // initializers extractVariable DOES walk.
-      this.scanFnRefSubtree(node, 0);
+      // C, C++ and Objective-C: a class, struct, union or enum defined in the
+      // declaration's type (`struct Foo { … } foo;`, `static struct { … }
+      // SPT;`) is a definition like one written on its own, and the variables
+      // keep their nodes beside it. So is a class the tree reads as a
+      // declaration's type in a file walked in brace scopes (`class X {…}`
+      // glued to the tokens after it by error recovery). In a class or
+      // function body the children walk reaches it; here, this branch skips
+      // that walk. Mirrored in the kernel (ccpp/mod.rs visit_node), which has
+      // no Objective-C walker.
+      const declaredType = this.walkDeclaredTypes ? getChildByField(node, 'type') : null;
+      const definedType = declaredType && isClassLikeDefinition(declaredType) ? declaredType : null;
+      if (definedType) this.visitNode(definedType);
+      const walked = this.extractVariable(node);
+      // extractVariable doesn't walk every initializer (a store's members are
+      // extracted one by one, and only TS/JS, Python, Go and Rust walk one at
+      // all), so scan the declaration subtree for function-as-value candidates
+      // — `const routes = { home: renderHome }`, `handlers = {"recv":
+      // target_cb}`. The scan halts at nested function definitions (their
+      // bodies are walked — and attributed — separately). It skips what was
+      // walked already: a type walked above, and every initializer
+      // extractVariable walked under the symbol it declares — a constant's, a
+      // component wrapper's (which must not hand the component it wraps to the
+      // file). Those captured their own, and flush-time dedup keys on the
+      // source, so the file would keep a second reference to each function
+      // from the same spot.
+      this.scanFnRefSubtree(node, 0, definedType ? new Set([definedType.id]) : walked);
       skipChildren = true; // extractVariable handles children
     }
     // Swift properties inside a type. A stored instance property becomes a `field`
@@ -1370,8 +2093,7 @@ export class TreeSitterExtractor {
         if (modifiers) {
           const walkAttrArgs = (n: SyntaxNode): void => {
             this.extractStaticMemberRef(n);
-            for (let i = 0; i < n.namedChildCount; i++) {
-              const c = n.namedChild(i);
+            for (const c of n.namedChildren) {
               if (c) walkAttrArgs(c);
             }
           };
@@ -1413,13 +2135,16 @@ export class TreeSitterExtractor {
     else if (this.extractor.importTypes.includes(nodeType)) {
       this.extractImport(node);
     }
-    // Re-export from another module — `export { X } from './y'` (TS/JS). A
-    // re-export is a dependency on the source module just like an import, but
-    // the export_statement is otherwise only descended into (no declaration to
-    // extract), so a barrel that ONLY re-exports produced zero edges and showed
-    // 0 dependents. Link each re-exported name to its definition. Children are
-    // still visited (a non-re-export `export const X = …` has no `source` and
-    // falls through to its normal declaration extraction).
+    // Re-export from another module — `export { X } from './y'`, `export * from
+    // './y'` (TS/JS). A re-export is a dependency on the source module just like
+    // an import, but the export_statement is otherwise only descended into (no
+    // declaration to extract), so a barrel that ONLY re-exports produced zero
+    // edges and showed 0 dependents. It imports the module as `import … from`
+    // does — an import node and a reference to the module, which links the
+    // barrel to the file it names (so a barrel of barrels can be followed) —
+    // and links each re-exported name to its definition. Children are still
+    // visited (a non-re-export `export const X = …` has no `source` and falls
+    // through to its normal declaration extraction).
     else if (
       nodeType === 'export_statement' &&
       (this.language === 'typescript' || this.language === 'tsx' ||
@@ -1427,26 +2152,22 @@ export class TreeSitterExtractor {
        this.language === 'arkts') &&
       getChildByField(node, 'source')
     ) {
+      const before = this.nodes.length;
+      this.extractImport(node);
+      this.reExportImports += this.nodes.length - before;
       const parentId = this.nodeStack[this.nodeStack.length - 1];
       if (parentId) this.emitReExportRefs(node, parentId);
     }
-    // Vuex MODULE default export — `export default { namespaced, actions: {…},
-    // mutations: {…} }` (the canonical Vuex module shape). Object-literal methods
-    // aren't otherwise extracted, so scan the config's actions/mutations/getters
-    // collections and extract their methods as nodes. Store-file gated (the
-    // ≥2-signal heuristic) so a plain default-exported object is untouched; skip
-    // the subtree afterward (the collection methods are now handled).
+    // `export default { … }` — a Vuex module, or any other object with
+    // function members (extractDefaultExportObject). Skip the subtree when it
+    // was handled.
     else if (
       nodeType === 'export_statement' &&
       (this.language === 'typescript' || this.language === 'tsx' ||
        this.language === 'javascript' || this.language === 'jsx') &&
-      this.looksLikeVueStoreFile()
+      this.extractDefaultExportObject(node)
     ) {
-      const exported = getChildByField(node, 'value');
-      if (exported && (exported.type === 'object' || exported.type === 'object_expression')) {
-        this.extractStoreCollectionMethods(exported);
-        skipChildren = true;
-      }
+      skipChildren = true;
     }
     // Check for function calls
     else if (this.extractor.callTypes.includes(nodeType)) {
@@ -1473,6 +2194,12 @@ export class TreeSitterExtractor {
         skipChildren = true;
       }
     }
+    // Kotlin `object : Api.Listener { … }`: an anonymous class, as Java's
+    // `new Api.Listener() { … }` is (extractKotlinObjectLiteral).
+    else if (this.language === 'kotlin' && nodeType === 'object_literal' &&
+      this.extractKotlinObjectLiteral(node, (header) => this.visitNode(header))) {
+      skipChildren = true;
+    }
     // (Decorator handling lives inside the symbol-creating extractors
     // — extractClass / extractFunction / extractProperty — because the
     // decorator node sits BEFORE the symbol in the AST and the walker
@@ -1495,7 +2222,9 @@ export class TreeSitterExtractor {
     // Visit children (unless the extract method already visited them)
     if (!skipChildren) {
       for (const child of node.namedChildren) {
-        this.visitNode(child);
+        if (child) {
+          this.visitNode(child);
+        }
       }
     }
   }
@@ -1507,7 +2236,10 @@ export class TreeSitterExtractor {
     kind: NodeKind,
     name: string,
     node: SyntaxNode,
-    extra?: Partial<Node>
+    extra?: Partial<Node>,
+    // False for a value no other scope names by this name — a local, or an
+    // object hung on a dotted path (see captureValueRefScope).
+    valueTarget = true
   ): Node | null {
     // Skip nodes with empty/missing names — they are not meaningful symbols
     // and would cause FK violations when edges reference them (see issue #42)
@@ -1556,6 +2288,10 @@ export class TreeSitterExtractor {
     }
 
     this.nodes.push(newNode);
+    if (!this.nodesById.has(newNode.id)) this.nodesById.set(newNode.id, newNode);
+    if (this.language === 'pascal' && node.type === 'declProc' && (kind === 'method' || kind === 'function')) {
+      this.indexPascalRoutine(newNode, node);
+    }
 
     // Add containment edge from parent
     if (this.nodeStack.length > 0) {
@@ -1566,10 +2302,13 @@ export class TreeSitterExtractor {
           target: id,
           kind: 'contains',
         });
+        if ((kind === 'function' || kind === 'class') && TS_JS_CHAIN_LANGUAGES.has(this.language)) {
+          this.scopeDeclarations.set(`${parentId}\0${name}`, newNode);
+        }
       }
     }
 
-    if (this.valueRefsEnabled) this.captureValueRefScope(kind, name, id, node);
+    if (this.valueRefsEnabled) this.captureValueRefScope(kind, name, id, node, valueTarget);
 
     return newNode;
   }
@@ -1579,8 +2318,7 @@ export class TreeSitterExtractor {
    * Used to locate inner type nodes (e.g. enum_specifier inside a typedef).
    */
   private findChildByTypes(node: SyntaxNode, types: string[]): SyntaxNode | null {
-    for (let i = 0; i < node.namedChildCount; i++) {
-      const child = node.namedChild(i);
+    for (const child of namedChildrenOf(node)) {
       if (child && types.includes(child.type)) return child;
     }
     return null;
@@ -1597,8 +2335,7 @@ export class TreeSitterExtractor {
     if (!types || types.length === 0 || !this.extractor?.extractPackage) return null;
 
     let pkgNode: SyntaxNode | null = null;
-    for (let i = 0; i < rootNode.namedChildCount; i++) {
-      const child = rootNode.namedChild(i);
+    for (const child of namedChildrenOf(rootNode)) {
       if (child && types.includes(child.type)) {
         pkgNode = child;
         break;
@@ -1640,6 +2377,18 @@ export class TreeSitterExtractor {
   }
 
   /**
+   * The qualified name of a class, struct or union whose declaration writes
+   * its name in a scope (getClassScope): C++'s out-of-line nested `struct
+   * SkipList<Key, Comparator>::Node` is `leveldb::SkipList::Node`, composed
+   * like an out-of-line method's. Its members are qualified under it
+   * (objectPathOwners). Undefined for any other.
+   */
+  private writtenScopeQualifiedName(node: SyntaxNode, name: string): string | undefined {
+    const scope = this.extractor?.getClassScope?.(node, this.source);
+    return scope ? this.composeReceiverQualifiedName(scope, name) : undefined;
+  }
+
+  /**
    * Build qualified name from node stack
    */
   private buildQualifiedName(name: string): string {
@@ -1648,7 +2397,14 @@ export class TreeSitterExtractor {
     // C/C++ enclosing namespaces prefix first (empty for every other language).
     const parts: string[] = [...this.namespacePrefix];
     for (const nodeId of this.nodeStack) {
-      const node = this.nodes.find((n) => n.id === nodeId);
+      // An object literal hung on a path qualifies what it holds by that path
+      // (`window.App::init`), which already carries its own scope.
+      const pathOwner = this.objectPathOwners.get(nodeId);
+      if (pathOwner !== undefined) {
+        parts.splice(0, parts.length, pathOwner);
+        continue;
+      }
+      const node = this.nodesById.get(nodeId);
       if (node && node.kind !== 'file') {
         parts.push(node.name);
       }
@@ -1659,14 +2415,21 @@ export class TreeSitterExtractor {
 
   /**
    * Build an ExtractorContext for passing to language-specific visitNode hooks.
+   * `walked` collects the initializers the hook walks, for the dispatcher's
+   * function-as-value scan to skip.
    */
-  private makeExtractorContext(): ExtractorContext {
+  private makeExtractorContext(): ExtractorContext & { walked: Set<number> | null } {
     // eslint-disable-next-line @typescript-eslint/no-this-alias
     const self = this;
-    return {
+    const ctx: ExtractorContext & { walked: Set<number> | null } = {
+      walked: null,
       createNode: (kind, name, node, extra) => self.createNode(kind, name, node, extra),
       visitNode: (node) => self.visitNode(node),
       visitFunctionBody: (body, functionId) => self.visitFunctionBody(body, functionId),
+      walkInitializer: (node, functionId = '') => {
+        (ctx.walked ??= new Set()).add(node.id);
+        self.visitFunctionBody(node, functionId);
+      },
       addUnresolvedReference: (ref) => self.unresolvedReferences.push(ref),
       pushScope: (nodeId) => self.nodeStack.push(nodeId),
       popScope: () => self.nodeStack.pop(),
@@ -1675,6 +2438,7 @@ export class TreeSitterExtractor {
       get nodeStack() { return self.nodeStack; },
       get nodes() { return self.nodes; },
     };
+    return ctx;
   }
 
   /**
@@ -1685,7 +2449,7 @@ export class TreeSitterExtractor {
     if (this.nodeStack.length === 0) return false;
     const parentId = this.nodeStack[this.nodeStack.length - 1];
     if (!parentId) return false;
-    const parentNode = this.nodes.find((n) => n.id === parentId);
+    const parentNode = this.nodesById.get(parentId);
     if (!parentNode) return false;
     return (
       parentNode.kind === 'class' ||
@@ -1723,6 +2487,20 @@ export class TreeSitterExtractor {
     if (this.extractor.getReceiverType?.(node, this.source)) {
       this.extractMethod(node);
       return;
+    }
+
+    // `Ctor.prototype.m = function () {…}` / `Ctor.m = function () {…}`: a
+    // method of the constructor (or class) the scope declares (#2966).
+    if (
+      !nameOverride &&
+      (node.type === 'function_expression' || node.type === 'arrow_function' || node.type === 'generator_function') &&
+      node.parent?.type === 'assignment_expression'
+    ) {
+      const member = this.constructorMember(node.parent, node);
+      if (member) {
+        this.extractConstructorMember(node, node.parent, member);
+        return;
+      }
     }
 
     // nameOverride is supplied only for explicitly-named anonymous functions the
@@ -1769,6 +2547,7 @@ export class TreeSitterExtractor {
       // descends into this subtree. (#528)
       const body = this.extractor.resolveBody?.(node, this.extractor.bodyField)
         ?? getChildByField(node, this.extractor.bodyField);
+      this.visitParameterDefaults(node, body);
       if (body) {
         this.visitFunctionBody(body, '');
       }
@@ -1787,9 +2566,9 @@ export class TreeSitterExtractor {
     }
 
     const docstring = this.docstringFor(node);
-    const signature = this.extractor.getSignature?.(node, this.source);
+    const signature = this.extractor.getSignature?.(node, this.signatureSource);
     const visibility = this.extractor.getVisibility?.(node);
-    const isExported = commonJsExport || this.extractor.isExported?.(node, this.source);
+    const isExported = commonJsExport || this.exportedMemberFn === node.id || this.extractor.isExported?.(node, this.source);
     const isAsync = this.extractor.isAsync?.(node);
     const isStatic = this.extractor.isStatic?.(node);
     const returnType = this.extractor.getReturnType?.(node, this.source);
@@ -1817,6 +2596,7 @@ export class TreeSitterExtractor {
     this.nodeStack.push(funcNode.id);
     const body = this.extractor.resolveBody?.(node, this.extractor.bodyField)
       ?? getChildByField(node, this.extractor.bodyField);
+    this.visitParameterDefaults(node, body);
     if (body) {
       this.visitFunctionBody(body, funcNode.id);
     }
@@ -1824,9 +2604,134 @@ export class TreeSitterExtractor {
   }
 
   /**
+   * The constructor (or class) a function assigned to `Ctor.prototype.m` or
+   * `Ctor.m` is a method of, with the method's name, when `Ctor` is a function
+   * or class declared in the scope the assignment is written in (#2966) — the
+   * classic way to give a constructor its methods, and its static ones. Null
+   * for anything else: another target (`exports.x`, `app.use`, a computed
+   * key), a constructor declared elsewhere or later, a generated or minified
+   * bundle. The function must be the assignment's whole right-hand side.
+   * Mirrored in the kernel (tsjs/extractors.rs constructor_member).
+   */
+  private constructorMember(assignment: SyntaxNode, value: SyntaxNode): { owner: Node; name: string; isStatic: boolean } | null {
+    if (!this.ownsObjectLiterals()) return null;
+    const right = getChildByField(assignment, 'right');
+    if (!right || right.startIndex !== value.startIndex || right.endIndex !== value.endIndex) return null;
+    const left = getChildByField(assignment, 'left');
+    if (left?.type !== 'member_expression') return null;
+    const property = getChildByField(left, 'property');
+    if (property?.type !== 'property_identifier') return null;
+    const name = getNodeText(property, this.source);
+    if (name === 'prototype') return null;
+    let object = getChildByField(left, 'object');
+    let isStatic = true;
+    if (object?.type === 'member_expression') {
+      const link = getChildByField(object, 'property');
+      if (link?.type !== 'property_identifier' || getNodeText(link, this.source) !== 'prototype') return null;
+      object = getChildByField(object, 'object');
+      isStatic = false;
+    }
+    if (object?.type !== 'identifier') return null;
+    const scopeId = this.nodeStack[this.nodeStack.length - 1];
+    const owner = scopeId ? this.scopeDeclarations.get(`${scopeId}\0${getNodeText(object, this.source)}`) : undefined;
+    return owner ? { owner, name, isStatic } : null;
+  }
+
+  /**
+   * Extract a function assigned to `Ctor.prototype.m` / `Ctor.m` as method `m`
+   * of `Ctor`: contained by it and qualified under it (`Ctor::m`), as a class's
+   * method is, static for `Ctor.m`. Its body is walked under the method.
+   */
+  private extractConstructorMember(
+    node: SyntaxNode,
+    assignment: SyntaxNode,
+    member: { owner: Node; name: string; isStatic: boolean }
+  ): void {
+    const statement = assignment.parent?.type === 'expression_statement' ? assignment.parent : assignment;
+    const saved = this.nodeStack;
+    this.nodeStack = [...saved, member.owner.id];
+    const method = this.createNode('method', member.name, node, {
+      docstring: this.docstringFor(statement),
+      signature: this.extractor!.getSignature?.(node, this.signatureSource),
+      visibility: this.extractor!.getVisibility?.(node),
+      isAsync: this.extractor!.isAsync?.(node),
+      isStatic: member.isStatic,
+      returnType: this.extractor!.getReturnType?.(node, this.source),
+    });
+    if (method) {
+      this.extractTypeAnnotations(node, method.id);
+      this.extractDecoratorsFor(node, method.id);
+      this.nodeStack.push(method.id);
+      const body = this.extractor!.resolveBody?.(node, this.extractor!.bodyField)
+        ?? getChildByField(node, this.extractor!.bodyField);
+      this.visitParameterDefaults(node, body);
+      if (body) this.visitFunctionBody(body, method.id);
+      this.nodeStack.pop();
+    }
+    this.nodeStack = saved;
+  }
+
+  /**
+   * A parameter's default value is code the function runs, each time a call
+   * leaves that argument out (#2588): `function render(note = buildNote())`
+   * calls buildNote as surely as `const note = buildNote()` in its body would.
+   * Each default, and a computed key in a destructured parameter, is walked as
+   * the body is, with the same scope on the stack, so its calls and `new`
+   * attribute to the function. The names a parameter binds and its type
+   * annotation are not walked. TS/JS only: elsewhere a default may run once,
+   * when the definition does (Python). A function with no body never runs.
+   * Mirrored in the kernel (tsjs/extractors.rs visit_parameter_defaults).
+   */
+  private visitParameterDefaults(fn: SyntaxNode, body: SyntaxNode | null | undefined): void {
+    if (!body || !TS_JS_CHAIN_LANGUAGES.has(this.language)) return;
+    // A class field holds its function: `onPick = (item = first()) => {…}`.
+    const owner = fn.type === 'public_field_definition' || fn.type === 'field_definition' ? body.parent : fn;
+    const params = owner ? getChildByField(owner, 'parameters') : null;
+    if (params) this.visitPatternDefaults(params);
+  }
+
+  /** The defaults in a parameter list or a destructuring pattern, in source order. */
+  private visitPatternDefaults(node: SyntaxNode): void {
+    switch (node.type) {
+      case 'formal_parameters':
+      case 'object_pattern':
+      case 'array_pattern':
+      case 'rest_pattern':
+        for (const child of node.namedChildren) {
+          if (child) this.visitPatternDefaults(child);
+        }
+        return;
+      case 'required_parameter':
+      case 'optional_parameter': {
+        const pattern = getChildByField(node, 'pattern');
+        if (pattern) this.visitPatternDefaults(pattern);
+        const value = getChildByField(node, 'value');
+        if (value) this.visitFunctionBody(value, '');
+        return;
+      }
+      case 'assignment_pattern':
+      case 'object_assignment_pattern': {
+        const left = getChildByField(node, 'left');
+        if (left) this.visitPatternDefaults(left);
+        const right = getChildByField(node, 'right');
+        if (right) this.visitFunctionBody(right, '');
+        return;
+      }
+      case 'pair_pattern': {
+        const key = getChildByField(node, 'key');
+        if (key?.type === 'computed_property_name') this.visitFunctionBody(key, '');
+        const value = getChildByField(node, 'value');
+        if (value) this.visitPatternDefaults(value);
+        return;
+      }
+    }
+  }
+
+  /**
    * Detect a React component declared via an HOC wrapper whose result is itself a
    * component: `forwardRef(...)`, `memo(...)`, `React.forwardRef/memo(...)`, and
-   * styled-components / emotion `styled.tag\`…\`` / `styled(Base)\`…\``. These
+   * styled-components / emotion `styled.tag\`…\`` / `styled(Base)\`…\``, typed
+   * (`styled.tag<Props>\`…\``) or not. These
    * initializers are a call / tagged-template (not a bare arrow), so the const is
    * otherwise classified `constant` — and a constant is skipped by both the
    * JSX-render edge synthesizer and component resolution, so `<Button/>` usages
@@ -1838,6 +2743,7 @@ export class TreeSitterExtractor {
    * `undefined` when this initializer is not a recognized component wrapper.
    */
   private reactComponentHoc(valueNode: SyntaxNode): { inner: SyntaxNode | null } | undefined {
+    if (this.isTypedStyledTemplate(valueNode)) return { inner: null };
     if (valueNode.type !== 'call_expression') return undefined;
     const callee = getChildByField(valueNode, 'function');
     if (!callee) return undefined;
@@ -1854,8 +2760,7 @@ export class TreeSitterExtractor {
     const args = getChildByField(valueNode, 'arguments');
     let inner: SyntaxNode | null = null;
     if (args) {
-      for (let i = 0; i < args.namedChildCount; i++) {
-        const a = args.namedChild(i);
+      for (const a of namedChildrenOf(args)) {
         if (a && (a.type === 'arrow_function' || a.type === 'function_expression')) {
           inner = a;
           break;
@@ -1866,12 +2771,49 @@ export class TreeSitterExtractor {
   }
 
   /**
+   * A styled tag with type arguments: `styled.div<Props>\`…\``,
+   * `styled(Base)<Props>\`…\``. tree-sitter's tagged-template call takes no type
+   * arguments, so when the type argument also reads as an expression the
+   * initializer parses as comparisons around it: `(styled.div < Props) > \`…\``.
+   * (A type argument that can't be an expression, like `<{ open: boolean }>`,
+   * error-recovers into a call on the tag instead, which the callee test in
+   * reactComponentHoc takes.) The tag is the leftmost operand, against a `<`;
+   * the template is the rightmost, against a `>` (`>>` when the type argument
+   * ends in its own `<…>`). Operators in between belong to the type argument:
+   * `<A & B>` parses as `(styled.div < A) & (B > \`…\`)`. Mirrored in the
+   * kernel (tsjs/extractors.rs is_typed_styled_template).
+   */
+  private isTypedStyledTemplate(valueNode: SyntaxNode): boolean {
+    if (valueNode.type !== 'binary_expression') return false;
+    let tagParent = valueNode;
+    let tag = getChildByField(valueNode, 'left');
+    while (tag?.type === 'binary_expression') {
+      tagParent = tag;
+      tag = getChildByField(tag, 'left');
+    }
+    let templateParent = valueNode;
+    let template = getChildByField(valueNode, 'right');
+    while (template?.type === 'binary_expression') {
+      templateParent = template;
+      template = getChildByField(template, 'right');
+    }
+    return (
+      !!tag &&
+      template?.type === 'template_string' &&
+      getChildByField(tagParent, 'operator')?.type === '<' &&
+      /^>+$/.test(getChildByField(templateParent, 'operator')?.type ?? '') &&
+      /^styled\b/.test(getNodeText(tag, this.source))
+    );
+  }
+
+  /**
    * Emit a `component` node for an HOC-wrapped React component declaration (see
    * reactComponentHoc). Named by the declarator (`Button`) and located at it so
    * the node range spans the body. When the wrapper has an inline render
    * function, its body is walked so the component's callees (hooks, helpers) are
    * captured under the component node — matching how a plain
-   * `const Foo = () => …` arrow component already behaves.
+   * `const Foo = () => …` arrow component already behaves. Without one, the
+   * initializer is walked instead (walkComponentWrapper).
    */
   private extractReactComponentNode(
     name: string,
@@ -1880,17 +2822,143 @@ export class TreeSitterExtractor {
     extra: { docstring?: string; signature?: string; isExported?: boolean }
   ): void {
     const compNode = this.createNode('component', name, declarator, extra);
-    if (!compNode || !innerFn || !this.extractor) return;
+    if (!compNode || !this.extractor) return;
     this.nodeStack.push(compNode.id);
-    const body = this.extractor.resolveBody?.(innerFn, this.extractor.bodyField)
-      ?? getChildByField(innerFn, this.extractor.bodyField);
-    if (body) this.visitFunctionBody(body, compNode.id);
+    if (innerFn) {
+      const body = this.extractor.resolveBody?.(innerFn, this.extractor.bodyField)
+        ?? getChildByField(innerFn, this.extractor.bodyField);
+      this.visitParameterDefaults(innerFn, body);
+      if (body) this.visitFunctionBody(body, compNode.id);
+    } else {
+      const value = getChildByField(declarator, 'value');
+      if (value) this.walkComponentWrapper(value);
+    }
     this.nodeStack.pop();
+  }
+
+  /**
+   * Walk a wrapper with no render function of its own — `styled.div\`…\``,
+   * `styled(Base).attrs(…)<P>\`…\``, emotion's and MUI's `styled(Base)(styles)`,
+   * `memo(Base)` — with its component on the stack, the way a constant's
+   * initializer is walked with the constant on it (#693). The template's
+   * interpolations, the `.attrs()` / `.withConfig()` / options arguments, a
+   * style function and a `memo` comparator are the component's own code.
+   *
+   * The wrapper's own chain is the library it is declared with: `styled`,
+   * `styled.div`, `.attrs`, `memo` name no project code, so their calls are not
+   * recorded (every one would park as a reference nothing answers). Nor is the
+   * component it wraps (`styled(ActionButton)`, `memo(Button)`) a function
+   * passed as a value: React renders it whenever it renders this one, so the
+   * JSX synthesizer links it as a render, a hop explore can follow. A type
+   * argument read as comparisons (`styled.div<Props>`, see
+   * isTypedStyledTemplate) is a type, and is not walked. Mirrored in the kernel
+   * (tsjs/extractors.rs walk_component_wrapper).
+   */
+  private walkComponentWrapper(link: SyntaxNode): void {
+    switch (link.type) {
+      case 'binary_expression': {
+        // `(styled(Base) < Props) > \`…\``: the tag is the leftmost operand
+        // and the template the rightmost; the operands between are the type.
+        let tag: SyntaxNode | null = link;
+        while (tag?.type === 'binary_expression') tag = getChildByField(tag, 'left');
+        let template: SyntaxNode | null = link;
+        while (template?.type === 'binary_expression') template = getChildByField(template, 'right');
+        if (tag) this.walkComponentWrapper(tag);
+        if (template) this.visitFunctionBody(template, '');
+        return;
+      }
+      case 'call_expression': {
+        const callee = getChildByField(link, 'function');
+        if (callee) this.walkComponentWrapper(callee);
+        const args = getChildByField(link, 'arguments');
+        if (!args) return;
+        // A tagged template's argument is its template: the styles.
+        if (args.type !== 'arguments') {
+          this.visitFunctionBody(args, '');
+          return;
+        }
+        // `styled(Base)`, `memo(Base)`: the first argument is the component
+        // wrapped, or a wrapper around it (`memo(forwardRef(Inner))`).
+        const calleeText = callee ? getNodeText(callee, this.source) : '';
+        const root = calleeText === 'styled' || REACT_COMPONENT_HOCS.has(calleeText);
+        const first = args.namedChild(0);
+        const base = root && (first?.type === 'identifier' || first?.type === 'member_expression') ? first : null;
+        for (const [i, arg] of args.namedChildren.entries()) {
+          if (!arg || (base && arg.startIndex === base.startIndex)) continue;
+          if (root && i === 0 && arg.type === 'call_expression' && this.isComponentWrapperCall(arg)) {
+            this.walkComponentWrapper(arg);
+          } else if (arg.type === 'arrow_function' || arg.type === 'function_expression') {
+            // A style or `.attrs()` function runs as the component's code; its
+            // body is walked as a render function's is, never named for the
+            // declarator (curriedWrapperBoundName would take MUI's
+            // `styled(Box)(({ theme }) => …)` for a function of its own).
+            const body = this.extractor!.resolveBody?.(arg, this.extractor!.bodyField)
+              ?? getChildByField(arg, this.extractor!.bodyField);
+            this.visitParameterDefaults(arg, body);
+            if (body) this.visitFunctionBody(body, '');
+          } else {
+            this.visitFunctionBody(arg, '');
+          }
+        }
+        this.captureWrapperArgumentRefs(args, base);
+        return;
+      }
+      case 'member_expression':
+      case 'subscript_expression': {
+        const object = getChildByField(link, 'object');
+        if (object) this.walkComponentWrapper(object);
+        return;
+      }
+      case 'non_null_expression':
+      case 'parenthesized_expression':
+      case 'instantiation_expression': {
+        // `styled.div<{ open: boolean }>` error-recovers into a call on
+        // `non_null_expression(instantiation_expression(styled.div, …))`.
+        const inner = getChildByField(link, 'function') ?? link.namedChild(0);
+        if (inner) this.walkComponentWrapper(inner);
+        return;
+      }
+    }
+  }
+
+  /** A call of the kind reactComponentHoc reads as a component wrapper: `styled…(…)`, `memo(…)`, `forwardRef(…)`. */
+  private isComponentWrapperCall(call: SyntaxNode): boolean {
+    const callee = getChildByField(call, 'function');
+    if (!callee) return false;
+    const text = getNodeText(callee, this.source);
+    return /^styled\b/.test(text) || REACT_COMPONENT_HOCS.has(text);
+  }
+
+  /**
+   * Function-as-value candidates (#756) among a wrapper call's arguments — a
+   * `memo` comparator, a style function passed by name — attributed to the
+   * component. The component the call wraps is not one: it is what the
+   * component renders.
+   */
+  private captureWrapperArgumentRefs(args: SyntaxNode, base: SyntaxNode | null): void {
+    const spec = this.fnRefSpec;
+    const rule = spec?.dispatch.get(args.type);
+    const fromNodeId = this.nodeStack[this.nodeStack.length - 1];
+    if (!spec || !rule || !fromNodeId) return;
+    for (const cand of captureFnRefCandidates(args, rule, spec, this.source)) {
+      if (base && cand.line === base.startPosition.row + 1 && cand.column === base.startPosition.column) continue;
+      this.fnRefCandidates.push({ ...cand, fromNodeId });
+    }
   }
 
   /**
    * Extract a class
    */
+  /**
+   * Whether `node` is a class to extract: one of the language's class types,
+   * except a TS/JS class expression without a name (`register(class extends
+   * Base {…})`), which is passed over as before (#2499).
+   */
+  private isClassTypeNode(node: SyntaxNode, nodeType: string): boolean {
+    if (!this.extractor!.classTypes.includes(nodeType)) return false;
+    return nodeType !== 'class' || !CLASS_EXPRESSION_LANGUAGES.has(this.language) || !!getChildByField(node, 'name');
+  }
+
   private extractClass(node: SyntaxNode, kind: NodeKind = 'class'): void {
     if (!this.extractor) return;
 
@@ -1906,31 +2974,50 @@ export class TreeSitterExtractor {
     const name = extractName(node, this.source, this.extractor);
     const docstring = this.docstringFor(node);
     const visibility = this.extractor.getVisibility?.(node);
-    const isExported = this.extractor.isExported?.(node, this.source);
+    // A class expression's name is bound inside the expression alone, so the
+    // class is never what a module exports by it, and it carries its head
+    // (`class Widget extends Base`) as its signature: a class declaration
+    // has none, which is how resolution tells the two apart (#2499).
+    const expression = node.type === 'class' && CLASS_EXPRESSION_LANGUAGES.has(this.language);
+    const isExported = expression ? false : this.extractor.isExported?.(node, this.source);
+    const scoped = this.writtenScopeQualifiedName(node, name);
 
     const classNode = this.createNode(kind, name, node, {
       docstring,
       visibility,
       isExported,
+      ...(expression && resolvedBody ? { signature: classExpressionHead(this.source, node, resolvedBody) } : {}),
+      ...this.cppBodyEnd(resolvedBody),
+      ...(scoped !== undefined ? { qualifiedName: scoped } : {}),
     });
     if (!classNode) return;
+    if (scoped !== undefined) this.objectPathOwners.set(classNode.id, scoped);
+    this.openCppClassScope(classNode, resolvedBody);
 
     // Extract extends/implements
     this.extractInheritance(node, classNode.id);
+    this.extractCMemberTypeRefs(node, classNode);
 
     // C# primary-constructor parameter dependencies (`class Svc(IRepo r, …)`).
     this.extractCsharpPrimaryCtorParamRefs(node, classNode.id);
+    this.extractDartPrimaryCtorRefs(node, classNode.id);
 
     // Extract decorators applied to the class (`@Foo class X {}`).
     this.extractDecoratorsFor(node, classNode.id);
 
     // Push to stack and visit body
     this.nodeStack.push(classNode.id);
+    this.extractDartNamedPrimaryCtor(node, classNode.name);
+    // The code in a bodied class's header (a Kotlin `I by Impl()`) is the
+    // class's own; a bodiless class walks its whole header just below.
+    if (resolvedBody) this.visitClassHeaderCode(node);
     const body = resolvedBody ?? node;
 
     // Visit all children for methods and properties
     for (const child of body.namedChildren) {
-      this.visitNode(child);
+      if (child) {
+        this.visitNode(child);
+      }
     }
 
     // Synthesize compile-time-generated members (Lombok accessors, #912). Runs
@@ -1941,6 +3028,15 @@ export class TreeSitterExtractor {
     }
 
     this.nodeStack.pop();
+  }
+
+  /**
+   * Walk the code a class's header holds (`classHeaderCode`) with the class
+   * on the stack, as the walk of a bodiless class's header does. Mirrored in
+   * the kernel (kotlin.rs `class_header_code`).
+   */
+  private visitClassHeaderCode(node: SyntaxNode): void {
+    for (const code of this.extractor?.classHeaderCode?.(node) ?? []) this.visitNode(code);
   }
 
   /**
@@ -1963,6 +3059,7 @@ export class TreeSitterExtractor {
       if (node.parent?.type === 'object' || node.parent?.type === 'object_expression') {
         const body = this.extractor.resolveBody?.(node, this.extractor.bodyField)
           ?? getChildByField(node, this.extractor.bodyField);
+        this.visitParameterDefaults(node, body);
         if (body) {
           this.visitFunctionBody(body, '');
         }
@@ -1986,7 +3083,7 @@ export class TreeSitterExtractor {
     }
 
     const docstring = this.docstringFor(node);
-    const signature = this.extractor.getSignature?.(node, this.source);
+    const signature = this.extractor.getSignature?.(node, this.signatureSource);
     const visibility = this.extractor.getVisibility?.(node);
     const isAsync = this.extractor.isAsync?.(node);
     const isStatic = this.extractor.isStatic?.(node);
@@ -1994,10 +3091,20 @@ export class TreeSitterExtractor {
     // on every ordinary method (breaks kernel↔wasm parity JSON equality).
     const isAbstract = this.extractor.isAbstract?.(node) ? true : undefined;
     const returnType = this.extractor.getReturnType?.(node, this.source);
+    // A method that is a top-level declaration (Go: `func (r *T) Name()`) has
+    // the same exportedness rule as a function — the name's case — and a
+    // consumer asking "can another package name this?" needs it on methods
+    // too. Class members keep the flag unset: their reachability is the
+    // class's, and the languages whose isExported walks the parent chain
+    // (JS/TS) would otherwise re-mark every member of an exported class.
+    const isExported = this.extractor.methodsAreTopLevel
+      ? this.extractor.isExported?.(node, this.source)
+      : undefined;
     const extraProps: Partial<Node> = {
       docstring,
       signature,
       visibility,
+      isExported,
       isAsync,
       isStatic,
       isAbstract,
@@ -2038,6 +3145,7 @@ export class TreeSitterExtractor {
     this.nodeStack.push(methodNode.id);
     const body = this.extractor.resolveBody?.(node, this.extractor.bodyField)
       ?? getChildByField(node, this.extractor.bodyField);
+    this.visitParameterDefaults(node, body);
     if (body) {
       this.visitFunctionBody(body, methodNode.id);
     }
@@ -2070,8 +3178,7 @@ export class TreeSitterExtractor {
     let body = this.extractor.resolveBody?.(node, this.extractor.bodyField)
       ?? getChildByField(node, this.extractor.bodyField);
     if (!body) body = node;
-    for (let i = 0; i < body.namedChildCount; i++) {
-      const child = body.namedChild(i);
+    for (const child of body.namedChildren) {
       if (child) {
         this.visitNode(child);
       }
@@ -2105,7 +3212,12 @@ export class TreeSitterExtractor {
     // (#1093) because the two defaults differ — a bodiless CLASS is kept
     // unless a language opts into skipping, a bodiless STRUCT is skipped
     // unless a language opts into keeping.
-    const body = getChildByField(node, this.extractor.bodyField);
+    //
+    // resolveBody first, as for classes and enums: a VB.NET Structure tags
+    // every member as its own `body` field, so the field alone yields only
+    // the first member.
+    const body = this.extractor.resolveBody?.(node, this.extractor.bodyField)
+      ?? getChildByField(node, this.extractor.bodyField);
     if (!body && node.type !== 'record_declaration' && !this.extractor.allowBodilessStruct)
       return;
 
@@ -2113,16 +3225,22 @@ export class TreeSitterExtractor {
     const docstring = this.docstringFor(node);
     const visibility = this.extractor.getVisibility?.(node);
     const isExported = this.extractor.isExported?.(node, this.source);
+    const scoped = this.writtenScopeQualifiedName(node, name);
 
     const aggregateNode = this.createNode(kind, name, node, {
       docstring,
       visibility,
       isExported,
+      ...this.cppBodyEnd(body),
+      ...(scoped !== undefined ? { qualifiedName: scoped } : {}),
     });
     if (!aggregateNode) return;
+    if (scoped !== undefined) this.objectPathOwners.set(aggregateNode.id, scoped);
+    this.openCppClassScope(aggregateNode, body);
 
     // Extract inheritance (e.g. Swift: struct HTTPMethod: RawRepresentable)
     this.extractInheritance(node, aggregateNode.id);
+    this.extractCMemberTypeRefs(node, aggregateNode);
 
     // C# primary-constructor parameter dependencies (`struct P(int x)`, and
     // `record struct M(decimal Amount)` which the grammar nests here).
@@ -2132,13 +3250,35 @@ export class TreeSitterExtractor {
     // no members to visit)
     if (body) {
       this.nodeStack.push(aggregateNode.id);
-      for (let i = 0; i < body.namedChildCount; i++) {
-        const child = body.namedChild(i);
+      for (const child of body.namedChildren) {
         if (child) {
           this.visitNode(child);
         }
       }
       this.nodeStack.pop();
+    }
+  }
+
+  /**
+   * A C or C++ class, struct or union references the types its members are
+   * declared with, as the class: members mint no nodes, and impact never climbs
+   * from a member to its container (Go's and Dart's fields are the same, #2655,
+   * #2327). Mirrored in the kernel (ccpp/mod.rs).
+   */
+  private extractCMemberTypeRefs(specifier: SyntaxNode, owner: Node): void {
+    if ((this.language !== 'c' && this.language !== 'cpp' && this.language !== 'objc') || isUnnamedMemberType(specifier)) return;
+    this.pushCTypeRefs(cMemberTypeNames(specifier, owner.name, this.source), owner);
+  }
+
+  private pushCTypeRefs(types: readonly CTypeName[], owner: Node): void {
+    for (const { name, node } of types) {
+      this.unresolvedReferences.push({
+        fromNodeId: owner.id,
+        referenceName: name,
+        referenceKind: 'references',
+        line: node.startPosition.row + 1,
+        column: node.startPosition.column,
+      });
     }
   }
 
@@ -2167,13 +3307,15 @@ export class TreeSitterExtractor {
 
     // Extract inheritance (e.g. Swift: enum AFError: Error)
     this.extractInheritance(node, enumNode.id);
+    this.extractDartPrimaryCtorRefs(node, enumNode.id);
 
     // Push to stack and visit body children (enum members, nested types, methods)
     this.nodeStack.push(enumNode.id);
+    this.extractDartNamedPrimaryCtor(node, enumNode.name);
+    this.visitClassHeaderCode(node);
 
     const memberTypes = this.extractor.enumMemberTypes;
-    for (let i = 0; i < body.namedChildCount; i++) {
-      const child = body.namedChild(i);
+    for (const child of body.namedChildren) {
       if (!child) continue;
 
       if (memberTypes?.includes(child.type)) {
@@ -2183,8 +3325,7 @@ export class TreeSitterExtractor {
         const entryBody = member ? child.namedChildren.find((c) => c.type === 'class_body') : undefined;
         if (member && entryBody) {
           this.nodeStack.push(member.id);
-          for (let j = 0; j < entryBody.namedChildCount; j++) {
-            const inner = entryBody.namedChild(j);
+          for (const inner of entryBody.namedChildren) {
             if (inner) this.visitNode(inner);
           }
           this.nodeStack.pop();
@@ -2210,8 +3351,7 @@ export class TreeSitterExtractor {
     // Check for identifier-like children (Swift: simple_identifier, TS: property_identifier)
     let first: Node | null = null;
     let found = false;
-    for (let i = 0; i < node.namedChildCount; i++) {
-      const child = node.namedChild(i);
+    for (const child of node.namedChildren) {
       if (child && (child.type === 'simple_identifier' || child.type === 'identifier' || child.type === 'property_identifier')) {
         const created = this.createNode('enum_member', getNodeText(child, this.source), child);
         first ??= created;
@@ -2292,16 +3432,69 @@ export class TreeSitterExtractor {
       // type annotation (#381). The generic walker handles TS-style
       // `type_annotation` children; the C# branch walks the `type` field.
       this.extractTypeAnnotations(node, propNode.id);
+      // A class property that holds an object literal (`static defaults = {…}`)
+      // has its members as a declaration's are (#3408). Its signature is its
+      // type and shows nothing of the literal, so every member is listed.
+      if (node.type === 'public_field_definition' || node.type === 'field_definition') {
+        this.extractObjectDataMembers(getChildByField(node, 'value'), propNode, 0);
+      }
     }
     return propNode;
   }
 
   /**
+   * The parts of a property declaration that run code, for the body walker.
+   * VB.NET writes its `Get` / `Set` blocks, `= initializer` and `As New T`
+   * as children of the declaration itself, so the declaration is walked
+   * whole, the way its methods are (resolveBody). C# runs code in each
+   * accessor's body (`get { … }`, `set => …`) and in the property's `value`:
+   * an expression body's `=> …` or an `= initializer`. Its attributes are
+   * not walked. Mirrored in the kernel (csharp.rs property_bodies).
+   */
+  private propertyBodies(node: SyntaxNode): SyntaxNode[] {
+    if (this.language === 'vbnet') return [node];
+    if (this.language !== 'csharp') return [];
+    const bodies: SyntaxNode[] = [];
+    for (const accessor of getChildByField(node, 'accessors')?.namedChildren ?? []) {
+      const body = accessor.type === 'accessor_declaration' ? getChildByField(accessor, 'body') : null;
+      if (body) bodies.push(body);
+    }
+    const value = getChildByField(node, 'value');
+    if (value) bodies.push(value);
+    return bodies;
+  }
+
+  /**
+   * A C# target-typed `new()` names no type, which is why INSTANTIATION_KINDS
+   * leaves `implicit_object_creation_expression` out. As a field's or
+   * property's initializer, though, it constructs the declared type:
+   * `private readonly List<Foo> _items = new();` instantiates List, as
+   * `new List<Foo>()` does. Emitted from the node-stack top (the member).
+   * Mirrored in the kernel (csharp.rs extract_target_typed_new).
+   */
+  private extractTargetTypedNew(value: SyntaxNode | null, declaredType: SyntaxNode | null): void {
+    if (this.language !== 'csharp' || value?.type !== 'implicit_object_creation_expression') return;
+    const className = declaredType ? csharpClassTypeName(declaredType, this.source) : null;
+    const fromNodeId = this.nodeStack[this.nodeStack.length - 1];
+    if (!className || !fromNodeId) return;
+    this.unresolvedReferences.push({
+      fromNodeId,
+      referenceName: className,
+      referenceKind: 'instantiates',
+      line: value.startPosition.row + 1,
+      column: value.startPosition.column,
+    });
+  }
+
+  /**
    * Extract a class field declaration (e.g. Java field_declaration, C# field_declaration).
    * Extracts each declarator as a 'field' kind node inside the owning class.
+   * Returns the initializers it walked (a C# declarator, a Java `value`), for
+   * the function-as-value scan to skip.
    */
-  private extractField(node: SyntaxNode): void {
-    if (!this.extractor) return;
+  private extractField(node: SyntaxNode): Set<number> {
+    const walked = new Set<number>();
+    if (!this.extractor) return walked;
 
     const docstring = this.docstringFor(node);
     const visibility = this.extractor.getVisibility?.(node);
@@ -2356,7 +3549,7 @@ export class TreeSitterExtractor {
             isStatic,
           });
         }
-        return;
+        return walked;
       }
     }
 
@@ -2400,12 +3593,26 @@ export class TreeSitterExtractor {
           // candidates, so a lambda / method reference / anonymous class in
           // `private final Runnable r = () -> target();` contributed NO call
           // edge at all and `target` looked callerless. Keyed on the `value`
-          // FIELD, which only Java's `variable_declarator` carries — C#,
-          // VB.NET and PHP spell their initializer differently and are
-          // deliberately untouched here.
-          const valueNode = getChildByField(decl, 'value');
+          // FIELD, which only Java's `variable_declarator` carries. VB.NET
+          // writes `= expr` (the declarator's `initializer`) or `As New T(…)`
+          // (inside its as_clause), and C# writes `= expr` as the
+          // declarator's last, unnamed child, so both walk the whole
+          // declarator. PHP spells its initializer differently and is
+          // untouched.
+          const wholeDeclarator = this.language === 'vbnet' || this.language === 'csharp';
+          const valueNode = wholeDeclarator ? decl : getChildByField(decl, 'value');
           if (valueNode) {
             this.nodeStack.push(fieldNode.id);
+            if (this.language === 'csharp') {
+              this.extractTargetTypedNew(
+                decl.namedChild(decl.namedChildCount - 1),
+                varDecl ? getChildByField(varDecl, 'type') : null,
+              );
+            }
+            // Its function-as-value candidates are the field's, captured here
+            // once (VB.NET captures none): the scan would take Java's again for
+            // the class.
+            walked.add(valueNode.id);
             this.visitFunctionBody(valueNode, fieldNode.id);
             this.nodeStack.pop();
           }
@@ -2424,6 +3631,543 @@ export class TreeSitterExtractor {
         });
       }
     }
+    return walked;
+  }
+
+  /**
+   * Whether a named object literal in this file owns its function members
+   * (#2300). TS/JS only; a generated or minified bundle — named so
+   * (`*.min.js`) or not (a vendored `bundle.js`, by its content) — keeps the
+   * old shape, so its single-letter objects don't become hundreds of nodes.
+   * Mirrored in the kernel (tsjs/extractors.rs owns_object_literals).
+   */
+  private ownsObjectLiterals(): boolean {
+    this.ownsObjects ??= TS_JS_CHAIN_LANGUAGES.has(this.language) && !isGeneratedFile(this.filePath) &&
+      !isMinifiedContent(this.filePath, this.source);
+    return this.ownsObjects;
+  }
+
+  /**
+   * The function an owned literal's member becomes, named by its static key:
+   * `load() {…}`, `load: () => {…}`, `load: function () {…}`, `load: function* () {…}`.
+   * Null for every other member — a computed key, a value, a shorthand, a spread.
+   */
+  private ownedMemberFunction(member: SyntaxNode): { fn: SyntaxNode; name: string } | null {
+    if (member.type === 'method_definition') {
+      const key = getChildByField(member, 'name');
+      return key && STATIC_OBJECT_KEY_TYPES.has(key.type) ? { fn: member, name: this.objectKeyName(key) } : null;
+    }
+    if (member.type !== 'pair') return null;
+    const key = getChildByField(member, 'key');
+    const value = getChildByField(member, 'value');
+    if (!key || !value || !STATIC_OBJECT_KEY_TYPES.has(key.type) || !OBJECT_MEMBER_FUNCTION_TYPES.has(value.type)) return null;
+    return { fn: value, name: this.objectKeyName(key) };
+  }
+
+  /** The object literal `value` is, through `as const`, `satisfies T` and parentheses; else null. */
+  private objectLiteralOf(value: SyntaxNode | null): SyntaxNode | null {
+    let node = value;
+    while (node && OBJECT_LITERAL_WRAPPER_TYPES.has(node.type)) {
+      node = node.namedChildren.find((child) => child !== null && child.type !== 'comment') ?? null;
+    }
+    return node && (node.type === 'object' || node.type === 'object_expression') ? node : null;
+  }
+
+  /**
+   * Every offset in the source where a comment could begin: each `//` and
+   * `/*`, in order. Read once for the file, in one pass, the first time a
+   * literal asks.
+   *
+   * A stretch of source with none of these holds no comment, so a literal of
+   * plain values is told from one somebody documented by a search of this
+   * list, without visiting a member. More than the comments (`'a//b'` in a
+   * string is one), never fewer: a comment node begins with one of the two.
+   * The `//` of `https://` is left out, as no comment that documents a member
+   * follows a `:` directly (one there is inside the member, between its key
+   * and its value), and a table of URLs is the commonest literal with a `//`.
+   */
+  private commentMarks(): Int32Array {
+    if (this.commentMarkOffsets) return this.commentMarkOffsets;
+    const source = this.source;
+    const marks: number[] = [];
+    for (let at = source.indexOf('/'); at !== -1; at = source.indexOf('/', at + 1)) {
+      const next = source.charCodeAt(at + 1);
+      if (next === 42 /* * */) {
+        marks.push(at);
+        at++;
+      } else if (next === 47 /* / */) {
+        if (at === 0 || source.charCodeAt(at - 1) !== 58 /* : */) marks.push(at);
+        at++;
+      }
+    }
+    this.commentMarkOffsets = Int32Array.from(marks);
+    return this.commentMarkOffsets;
+  }
+
+  /** Whether a comment could begin in `[start, end)` of the source. */
+  private mayHoldComment(start: number, end: number): boolean {
+    const marks = this.commentMarks();
+    let low = 0;
+    let high = marks.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (marks[mid]! < start) low = mid + 1;
+      else high = mid;
+    }
+    return low < marks.length && marks[low]! < end;
+  }
+
+  /**
+   * The data members of the literal a module-scope owner is initialized with
+   * (#3408; see OBJECT_DATA_MEMBER_MAX_DEPTH for which). A documented member
+   * gets a `field` node. All of them are listed on the owner by name
+   * (`objectMembers`, see ObjectMemberNames), so one without a node is found
+   * without costing one, and any of them by a word of its name. Nodes and
+   * names only: the calls and references written in a member's value are
+   * extracted where they always were.
+   *
+   * A literal the owner's signature shows whole lists nothing, and one no
+   * comment is written in gets no nodes. With neither, which is most literals,
+   * no member is visited.
+   *
+   * The owner is the declaration the value initializes, or the file for a
+   * value no declaration holds (extractModuleValueMembers).
+   */
+  private extractObjectDataMembers(value: SyntaxNode | null, owner: Node, shown = INIT_SIGNATURE_CHARS): void {
+    if (!value || !this.ownsObjectLiterals()) return;
+    const literals = this.memberLiteralsOf(value);
+    if (literals.length === 0) return;
+    // `shown` is how much of the value the owner's signature shows: a hundred
+    // characters for a declaration, none for the file.
+    const listed = value.endIndex - value.startIndex > shown;
+    const ofFile = owner.kind === 'file';
+    const newList = (): ObjectMemberList => ({ names: [], lines: [], line: 0, newline: -1, newlineFrom: Infinity });
+    // A file keeps one list for everything it holds with no declaration of its own.
+    const list = !listed ? null : ofFile ? (this.fileMemberList ??= newList()) : newList();
+    const enclosing = this.nodeStack;
+    if (!ofFile) this.nodeStack = [...enclosing, owner.id];
+    for (const literal of literals) {
+      if (!list && !this.mayHoldComment(literal.startIndex, literal.endIndex)) continue;
+      this.walkObjectDataMembers(literal, 1, [], list);
+    }
+    this.nodeStack = enclosing;
+    if (list && !ofFile && list.names.length > 0) {
+      owner.objectMembers = { names: list.names.join(' '), lines: list.lines.join(' ') };
+    }
+  }
+
+  /**
+   * The object literals whose members a value gives its owner: the value
+   * itself, through `as const`, `satisfies` and parentheses, or the literals
+   * handed directly to the call or the `new` it is (`defineConfig({…})`,
+   * `defineStore('cart', {…})`, `new Vuex.Store({…})`). A configuration is
+   * as often written the second way as the first.
+   */
+  private memberLiteralsOf(value: SyntaxNode): SyntaxNode[] {
+    let node: SyntaxNode | null = value;
+    while (node && OBJECT_LITERAL_WRAPPER_TYPES.has(node.type)) {
+      node = node.namedChildren.find((child) => child !== null && child.type !== 'comment') ?? null;
+    }
+    if (!node) return [];
+    if (node.type === 'object' || node.type === 'object_expression') return [node];
+    if (node.type !== 'call_expression' && node.type !== 'new_expression') return [];
+    const literals: SyntaxNode[] = [];
+    for (const argument of getChildByField(node, 'arguments')?.namedChildren ?? []) {
+      const literal = argument ? this.objectLiteralOf(argument) : null;
+      if (literal) literals.push(literal);
+    }
+    return literals;
+  }
+
+  /**
+   * The members of what a module exports or assigns with no declaration to
+   * hold them: `export default {…}`, `export default defineConfig({…})`,
+   * `module.exports = {…}`, `window.APP_CONFIG = {…}`. They are listed on the
+   * file, and a documented one is a `field` node at file scope. Not in a
+   * single-file component, whose default export is the component: every one
+   * of them has a `name`, a `props` and a `data`.
+   */
+  private extractModuleValueMembers(value: SyntaxNode | null): void {
+    if (!value || SFC_SCRIPT_HOST_FILE.test(this.filePath)) return;
+    const file = this.nodesById.get(`file:${this.filePath}`);
+    if (file) this.extractObjectDataMembers(value, file, 0);
+  }
+
+  /** Whether an assignment's target is a name or a path of names (`config`, `module.exports`, `window.App.config`), not `this.x` or `a[k]`. */
+  private assignsToNames(left: SyntaxNode | null): boolean {
+    if (!left || (left.type !== 'identifier' && left.type !== 'member_expression')) return false;
+    const text = getNodeText(left, this.source);
+    return /^[A-Za-z_$][A-Za-z0-9_$]*(\.[A-Za-z_$][A-Za-z0-9_$]*)*$/.test(text) && !text.startsWith('this.');
+  }
+
+  /**
+   * `holders` are the members between the owner and `obj` that have no node
+   * yet, outermost first: each holds the literal the next is written in. The
+   * first documented member found under them gives them their nodes, in that
+   * order, and puts them on the stack; a branch with nothing documented in it
+   * leaves no node behind.
+   *
+   * `list` takes the name of every member, in source order, with `{` and `}`
+   * around the members of a nested literal and `#` before one that has a
+   * node; null when the owner lists none.
+   */
+  private walkObjectDataMembers(
+    obj: SyntaxNode,
+    depth: number,
+    holders: Array<{ member: SyntaxNode; name: string; made: boolean }>,
+    list: ObjectMemberList | null,
+  ): void {
+    // Whether the named child before this one is a comment: what
+    // `previousNamedSibling` would say, kept from the pass itself.
+    let underComment = false;
+    for (const member of obj.namedChildren) {
+      if (!member) continue;
+      const commented = underComment;
+      const type = member.type;
+      underComment = type === 'comment';
+      if (type !== 'pair') continue;
+      // Neither a comment above it nor room for one inside it: a plain value,
+      // or a literal of them. Nothing here can have a node.
+      const end = member.endIndex;
+      const plain = !commented && !this.mayHoldComment(member.startIndex, end);
+      if (plain) {
+        if (!list) continue;
+        // Most members of a listed literal are a name and a number or a
+        // string, and are listed from the source without another question
+        // of the parser.
+        const name = this.plainLeafMemberName(member.startIndex, end);
+        if (name !== null) {
+          this.listObjectMember(list, name, member, end);
+          continue;
+        }
+      }
+      if (this.ownedMemberFunction(member)) continue;
+      const key = getChildByField(member, 'key');
+      if (!key || (key.type !== 'property_identifier' && key.type !== 'string')) continue;
+      const name = this.objectKeyName(key);
+      if (!OBJECT_DATA_MEMBER_NAME.test(name)) continue;
+      const value = getChildByField(member, 'value');
+      const nested = depth < OBJECT_DATA_MEMBER_MAX_DEPTH ? this.objectLiteralOf(value) : null;
+      // The comment above the member. One written after the member before it,
+      // on that member's line (`retries: 3, // per request`), is not this one's.
+      const docstring = commented ? getPrecedingDocstring(member, this.source, [], true) : undefined;
+      let node: Node | null = null;
+      if (docstring) {
+        for (const holder of holders) {
+          if (holder.made) continue;
+          const made = this.createNode('field', holder.name, holder.member, {}, false);
+          if (made) this.nodeStack.push(made.id);
+          holder.made = made !== null;
+        }
+        // The start of the value, cut from the source where it stands: a member
+        // can hold a megabyte of rows, and only what is shown is copied. A cut
+        // never splits a surrogate pair (the kernel's slice_utf16).
+        const length = nested || !value ? 0 : value.endIndex - value.startIndex;
+        let shown = Math.min(length, OBJECT_DATA_MEMBER_VALUE_CHARS);
+        if (shown < length && shown > 0) {
+          const last = this.source.charCodeAt(value!.startIndex + shown - 1);
+          if (last >= 0xd800 && last <= 0xdbff) shown--;
+        }
+        node = this.createNode('field', name, member, {
+          docstring,
+          signature: length > 0
+            ? `= ${this.source.substring(value!.startIndex, value!.startIndex + shown)}${length > shown ? '...' : ''}`
+            : undefined,
+        }, false);
+      }
+      // Listed before what it holds, and marked below if it has a node or
+      // is given one by a documented member found under it.
+      const at = list ? list.names.length : 0;
+      if (list) this.listObjectMember(list, name, member, end);
+      const holder = node ? null : { member, name, made: false };
+      if (nested && (list || this.mayHoldComment(nested.startIndex, nested.endIndex))) {
+        const inner = list ? list.names.push('{') : 0;
+        if (node) {
+          this.nodeStack.push(node.id);
+          this.walkObjectDataMembers(nested, depth + 1, [], list);
+          this.nodeStack.pop();
+        } else {
+          holders.push(holder!);
+          this.walkObjectDataMembers(nested, depth + 1, holders, list);
+          holders.pop();
+          if (holder!.made) this.nodeStack.pop();
+        }
+        if (list) {
+          if (list.names.length === inner) list.names.pop();
+          else list.names.push('}');
+        }
+      }
+      if (list && (node || holder?.made)) list.names[at] = `#${list.names[at]}`;
+    }
+  }
+
+  /**
+   * The name of the member written in `[start, end)` of the source, when its
+   * text alone says it is a data member that holds no literal: a key that
+   * reads as a name, a colon, and a value that begins as no function and no
+   * object literal can (a digit, a quote, `[`, a sign, `true`, `false`,
+   * `null`). Null for every other member, which the tree is asked about. The
+   * member has no comment above it or in it.
+   *
+   * What this says of a member is what walkObjectDataMembers finds by asking:
+   * a function begins with a name, `(` or `<`, an object literal with `{` or
+   * `(`, and both are left to it.
+   */
+  private plainLeafMemberName(start: number, end: number): string | null {
+    const source = this.source;
+    let at = start;
+    const first = source.charCodeAt(at);
+    let name: string;
+    if (first === 39 /* ' */ || first === 34 /* " */) {
+      const close = source.indexOf(first === 39 ? "'" : '"', at + 1);
+      if (close === -1 || close >= end) return null;
+      name = source.substring(at + 1, close);
+      at = close + 1;
+    } else {
+      let to = at;
+      for (let c = first; (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 95 || c === 36; c = source.charCodeAt(to)) to++;
+      if (to === at) return null;
+      name = source.substring(at, to);
+      at = to;
+    }
+    if (!OBJECT_DATA_MEMBER_NAME.test(name)) return null;
+    while (at < end && isPlainSpace(source.charCodeAt(at))) at++;
+    if (source.charCodeAt(at) !== 58 /* : */) return null;
+    at++;
+    while (at < end && isPlainSpace(source.charCodeAt(at))) at++;
+    if (at >= end) return null;
+    const c = source.charCodeAt(at);
+    if ((c >= 48 && c <= 57) || c === 39 || c === 34 || c === 96 /* ` */ || c === 91 /* [ */ || c === 45 /* - */ || c === 43 /* + */) {
+      return name;
+    }
+    for (const word of PLAIN_LEAF_WORDS) {
+      if (source.startsWith(word, at)) {
+        const after = source.charCodeAt(at + word.length);
+        // The whole word: `nullable` and `true$` are names, and a name can begin a function.
+        if (at + word.length >= end || !((after >= 97 && after <= 122) || (after >= 65 && after <= 90) || (after >= 48 && after <= 57) || after === 95 || after === 36 || after === 92 || after >= 128)) return name;
+      }
+    }
+    return null;
+  }
+
+  /** Add `member`, which ends at `end`, to its owner's list: its name as the index reads it, and where it is. */
+  private listObjectMember(list: ObjectMemberList, name: string, member: SyntaxNode, end: number): void {
+    list.names.push(indexedMemberName(name));
+    const line = member.startPosition.row + 1;
+    // The lines the member runs past its first, counted in the source: nearly
+    // every member has none. The next line break is looked for once it is
+    // passed and not for each member: a literal written on one line has none
+    // to find, and looking from each of its members reads to the end of the
+    // file every time.
+    // What is kept answers for a member that starts between where it was
+    // looked for and where it was found: the next member, and not one inside
+    // a member already counted, which starts before.
+    const start = member.startIndex;
+    if (start < list.newlineFrom || (list.newline !== -1 && list.newline < start)) {
+      list.newline = this.source.indexOf('\n', start);
+      list.newlineFrom = start;
+    }
+    let more = 0;
+    while (list.newline !== -1 && list.newline < end) {
+      more++;
+      list.newlineFrom = list.newline + 1;
+      list.newline = this.source.indexOf('\n', list.newlineFrom);
+    }
+    const delta = (line - list.line).toString(36);
+    list.lines.push(more > 0 ? `${delta}+${more.toString(36)}` : delta);
+    list.line = line;
+  }
+
+  /** `value` when it is an object literal that owns at least one function member, else null. */
+  private ownedObjectValue(value: SyntaxNode | null): SyntaxNode | null {
+    if (!value || (value.type !== 'object' && value.type !== 'object_expression') || !this.ownsObjectLiterals()) return null;
+    for (const member of namedChildrenOf(value)) {
+      if (member && this.ownedMemberFunction(member)) return value;
+    }
+    return null;
+  }
+
+  /**
+   * Extract an owned literal's members: each function member becomes a node
+   * of its own, qualified under the owner (at file scope for one on the global
+   * object, `global`). Every other member — a value, a computed key, a spread —
+   * runs where the literal is written, so it is walked there: under the owner
+   * for a module-scope declaration (`valuesUnderOwner`, its initializer's calls
+   * are the constant's, #693), under the enclosing function for a local or an
+   * assignment, as they were before members had nodes. The literal's shorthand
+   * members (`{ load }`) go to the function-as-value capture the same way. The
+   * members of the module's export object (`exported`) are exported.
+   */
+  private extractOwnedObjectMembers(obj: SyntaxNode, ownerId: string, valuesUnderOwner: boolean, global: boolean, exported = false): void {
+    const enclosing = this.nodeStack;
+    const ownerStack = [...(global ? enclosing.slice(0, 1) : enclosing), ownerId];
+    const valueStack = valuesUnderOwner ? ownerStack : enclosing;
+    this.nodeStack = valueStack;
+    this.maybeCaptureFnRefs(obj, obj.type);
+    for (const member of obj.namedChildren) {
+      if (!member) continue;
+      const owned = this.ownedMemberFunction(member);
+      this.nodeStack = owned ? ownerStack : valueStack;
+      if (owned) {
+        this.exportedMemberFn = exported ? owned.fn.id : null;
+        this.extractFunction(owned.fn, owned.name);
+        this.exportedMemberFn = null;
+      } else {
+        this.visitFunctionBody(member, '');
+      }
+    }
+    this.nodeStack = enclosing;
+  }
+
+  /**
+   * `const api = { load() {…} }` written in a function body or an IIFE: the
+   * owner gets the node a module-scope declaration would, and its members are
+   * extracted under it (#2300). Returns false when the declarator holds no
+   * owned literal, leaving it to the walker.
+   */
+  private extractLocalObjectOwner(declarator: SyntaxNode): boolean {
+    const nameNode = getChildByField(declarator, 'name');
+    if (nameNode?.type !== 'identifier') return false;
+    const obj = this.ownedObjectValue(getChildByField(declarator, 'value'));
+    if (!obj) return false;
+    const declaration = declarator.parent;
+    const isConst = declaration ? (this.extractor?.isConst?.(declaration) ?? false) : false;
+    const initSignature = initSignatureOf(getNodeText(obj, this.source));
+    // A local: never the target of another scope's value read.
+    const owner = this.createNode(isConst ? 'constant' : 'variable', getNodeText(nameNode, this.source), declarator, {
+      docstring: this.docstringFor(declarator),
+      signature: initSignature,
+      isExported: false,
+    }, false);
+    if (!owner) return false;
+    this.extractVariableTypeAnnotation(declarator, owner.id);
+    this.extractObjectDataMembers(obj, owner);
+    this.extractOwnedObjectMembers(obj, owner.id, false, false);
+    return true;
+  }
+
+  /**
+   * `window.App = {…}` / `App.utils = {…}` / `dw_page = {…}`: an object
+   * literal assigned to a name owns its function members like a declared one
+   * (#2300). Assigned to a plain identifier — an implicit global, or a binding
+   * declared elsewhere — it is qualified like a declaration. Hung on a path,
+   * the owner is named by the path's last link and qualified by the path as
+   * written — `window.App`, `App.utils` — so its members read
+   * `window.App::init`: a property is reached through its object, not through
+   * the function that happened to assign it (Lua's `M.helpers::a` reads the
+   * same way). A path on the global object is global wherever it is written,
+   * so it is also contained by the file. The module's own export object,
+   * `module.exports = {…}`, owns its members the same way (`module.exports::m`,
+   * #2966); other CommonJS export targets and prototypes are not namespaces
+   * and are left alone. Returns false (nothing extracted) for any other
+   * assignment.
+   */
+  private extractAssignedObjectOwner(node: SyntaxNode, moduleLevel: boolean): boolean {
+    const right = getChildByField(node, 'right');
+    const obj = this.ownedObjectValue(right);
+    const path = obj ? this.objectOwnerPath(getChildByField(node, 'left')) : null;
+    // A plain name assigned at module level is a global (`dw_page = {…}`); in
+    // a function it is a local being reassigned (`e = {…}` in a bundle's IIFE).
+    if (!obj || !path || (path.length === 1 && !moduleLevel)) {
+      // An object that owns no function gets no node here. Assigned to a name
+      // at module level it is a module's settings all the same
+      // (`module.exports = {…}`): its members are the file's (#3408).
+      if (moduleLevel && this.assignsToNames(getChildByField(node, 'left'))) this.extractModuleValueMembers(right);
+      return false;
+    }
+    const qualifiedName = path.length > 1 ? path.join('.') : undefined;
+    const global = path.length > 1 && HOST_GLOBAL_ROOTS.has(path[0]!);
+    const saved = this.nodeStack;
+    if (global) this.nodeStack = saved.slice(0, 1);
+    const initSignature = initSignatureOf(getNodeText(obj, this.source));
+    const statement = node.parent?.type === 'expression_statement' ? node.parent : node;
+    // `App.utils` is read as `App.utils`, never as a bare `utils`: only a name
+    // the code reads by that name is a value-read target.
+    const owner = this.createNode('variable', path[path.length - 1]!, node, {
+      docstring: this.docstringFor(statement),
+      signature: initSignature,
+      isExported: false,
+      ...(qualifiedName !== undefined ? { qualifiedName } : {}),
+    }, path.length === 1 || global);
+    this.nodeStack = saved;
+    if (!owner) return false;
+    if (qualifiedName !== undefined) this.objectPathOwners.set(owner.id, qualifiedName);
+    this.extractObjectDataMembers(obj, owner);
+    this.extractOwnedObjectMembers(obj, owner.id, false, global, qualifiedName === 'module.exports');
+    return true;
+  }
+
+  /**
+   * `export default { … }` (TS/JS), read one of two ways; true when the
+   * statement's subtree is handled here:
+   * - A Vuex MODULE in a store file (the ≥2-signal heuristic), `export default
+   *   { namespaced, actions: {…}, mutations: {…} }`: the methods of its
+   *   actions/mutations/getters collections are extracted as nodes
+   *   (extractStoreCollectionMethods). A store file's default object with
+   *   neither a collection nor a function member is skipped, as before.
+   * - Any other object with function members owns them as a named literal
+   *   does (#2300, #3393): a Vuex module split into files (`actions.js` is
+   *   `export default { fetchUser() {…} }`), an API module. It has no name of
+   *   its own, so its owner is named for the export, `default`, as
+   *   `module.exports = {…}` is named for its own (#2966): the members read
+   *   `default::fetchUser`. The owner is the statement, a constant (the export
+   *   binding is never reassigned) and the module's default export; its
+   *   members are exported with it, and the rest of the literal is walked
+   *   under it, as a module-scope declaration's is (#693). A single-file
+   *   component's script is not read so: what it default-exports is the
+   *   component, whose options the Vue extractor names (vue-options-api).
+   * Mirrored in the kernel (tsjs/extractors.rs extract_default_export_object).
+   */
+  private extractDefaultExportObject(statement: SyntaxNode): boolean {
+    const value = getChildByField(statement, 'value');
+    if (value?.type !== 'object' && value?.type !== 'object_expression') {
+      // `export default defineConfig({…})`, `export default {…} satisfies Config`:
+      // no node of its own, and its members are the file's (#3408).
+      this.extractModuleValueMembers(value);
+      return false;
+    }
+    if (this.looksLikeVueStoreFile() && this.extractStoreCollectionMethods(value)) return true;
+    const obj = SFC_SCRIPT_HOST_FILE.test(this.filePath) ? null : this.ownedObjectValue(value);
+    if (!obj) {
+      // An object of values, as a file of settings or of messages exports.
+      this.extractModuleValueMembers(value);
+      return this.looksLikeVueStoreFile();
+    }
+    const initSignature = initSignatureOf(getNodeText(obj, this.source));
+    const owner = this.createNode('constant', 'default', statement, {
+      docstring: this.docstringFor(statement),
+      signature: initSignature,
+      isExported: true,
+    });
+    if (!owner) return this.looksLikeVueStoreFile();
+    this.extractObjectDataMembers(obj, owner);
+    this.extractOwnedObjectMembers(obj, owner.id, true, false);
+    return true;
+  }
+
+  /**
+   * The links of an assignment target written as plain names — `dw_page` →
+   * `['dw_page']`, `window.App` → `['window', 'App']`, `App.utils.dom` →
+   * `['App', 'utils', 'dom']`, `module.exports` (the module's export object,
+   * #2966) — or null for anything else: `this.x`, a computed `a[k]`, a call,
+   * another CommonJS export target (`exports.x`, `module.exports.x`), or a
+   * prototype.
+   */
+  private objectOwnerPath(left: SyntaxNode | null): string[] | null {
+    const path: string[] = [];
+    let cur = left;
+    while (cur?.type === 'member_expression') {
+      const property = getChildByField(cur, 'property');
+      if (property?.type !== 'property_identifier') return null;
+      path.unshift(getNodeText(property, this.source));
+      cur = getChildByField(cur, 'object');
+    }
+    if (cur?.type !== 'identifier') return null;
+    const root = getNodeText(cur, this.source);
+    const exportObject = root === 'module' && path.length === 1 && path[0] === 'exports';
+    if (!exportObject && (root === 'module' || root === 'exports' || path.includes('prototype'))) return null;
+    path.unshift(root);
+    return path;
   }
 
   /**
@@ -2434,8 +4178,7 @@ export class TreeSitterExtractor {
    * `key: function() {}` pairs and method shorthand `key() {}`.
    */
   private extractObjectLiteralFunctions(obj: SyntaxNode): void {
-    for (let i = 0; i < obj.namedChildCount; i++) {
-      const member = obj.namedChild(i);
+    for (const member of obj.namedChildren) {
       if (!member) continue;
       if (member.type === 'pair') {
         const key = getChildByField(member, 'key');
@@ -2465,16 +4208,33 @@ export class TreeSitterExtractor {
    * default }`. The declaration's own `isExported` (an `export_statement`
    * ancestor) cannot see these, so a store written as `const useStore =
    * create(…)` + `export default useStore` read as unexported and its actions
-   * were never extracted. One anchored regex over the file source; JS-family
-   * callers only.
+   * were never extracted. JS-family callers only.
+   *
+   * The file is read for them once: every name an `export default NAME` or an
+   * `export { … }` names. Read again for each name, with a pattern compiled
+   * for it, a file of twenty thousand unexported constants took a second for
+   * every megabyte, and four times that for each doubling.
    */
   private isExportedLater(name: string): boolean {
     if (!/^[A-Za-z_$][\w$]*$/.test(name)) return false;
-    const re = new RegExp(
-      `^[ \\t]*export\\s+(?:default\\s+${name}\\s*;?[ \\t]*$|\\{[^}]*\\b${name}\\b[^}]*\\})`,
-      'm'
-    );
-    return re.test(this.source);
+    if (!this.laterExports) {
+      const names = new Set<string>();
+      // One statement, tried where a line opens with `export`. Inside
+      // `{ … }` a name is bounded by a character that can't continue an
+      // identifier, not by `\b`, which takes a `$` for a separator: it can't
+      // bound `items$` and finds `items` inside it. Spelled in ASCII, as the
+      // kernel spells it, since the kernel's `\w` is Unicode.
+      const statement = /[ \t]*export\s+(?:default\s+([A-Za-z_$][0-9A-Za-z_$]*)\s*;?[ \t]*$|\{([^}]*)\})/my;
+      for (const line of this.source.matchAll(/^[ \t]*export(?=\s)/gm)) {
+        statement.lastIndex = line.index!;
+        const found = statement.exec(this.source);
+        if (!found) continue;
+        if (found[1] !== undefined) names.add(found[1]);
+        else for (const word of found[2]!.match(/[0-9A-Za-z_$]+/g) ?? []) names.add(word);
+      }
+      this.laterExports = names;
+    }
+    return this.laterExports.has(name);
   }
 
   /** Property-key text with surrounding quotes stripped (`'foo'` → `foo`). */
@@ -2495,8 +4255,7 @@ export class TreeSitterExtractor {
     if (depth > 4) return null;
     const args = getChildByField(callNode, 'arguments');
     if (!args) return null;
-    for (let i = 0; i < args.namedChildCount; i++) {
-      const arg = args.namedChild(i);
+    for (const arg of namedChildrenOf(args)) {
       if (!arg) continue;
       if (arg.type === 'arrow_function' || arg.type === 'function_expression') {
         const obj = this.functionReturnedObject(arg);
@@ -2533,8 +4292,7 @@ export class TreeSitterExtractor {
     if (direct) return direct;
     // `(set, get) => { return {...} }` — scan top-level return statements.
     if (body.type === 'statement_block') {
-      for (let i = 0; i < body.namedChildCount; i++) {
-        const stmt = body.namedChild(i);
+      for (const stmt of namedChildrenOf(body)) {
         if (stmt?.type !== 'return_statement') continue;
         for (let j = 0; j < stmt.namedChildCount; j++) {
           const obj = asObject(stmt.namedChild(j));
@@ -2565,11 +4323,9 @@ export class TreeSitterExtractor {
     if (calleeName !== 'createApi' && calleeName !== 'injectEndpoints') return null;
     const args = getChildByField(callNode, 'arguments');
     if (!args) return null;
-    for (let i = 0; i < args.namedChildCount; i++) {
-      const arg = args.namedChild(i);
+    for (const arg of namedChildrenOf(args)) {
       if (arg?.type !== 'object' && arg?.type !== 'object_expression') continue;
-      for (let j = 0; j < arg.namedChildCount; j++) {
-        const member = arg.namedChild(j);
+      for (const member of namedChildrenOf(arg)) {
         // Two equally-common spellings: `endpoints: build => ({...})` (pair with an
         // arrow value) and `endpoints(build) { return {...} }` (method shorthand).
         if (member?.type === 'pair') {
@@ -2597,8 +4353,7 @@ export class TreeSitterExtractor {
    * never a node — so the generated `useXQuery` hook can't be bridged to it.
    */
   private extractRtkEndpoints(obj: SyntaxNode): void {
-    for (let i = 0; i < obj.namedChildCount; i++) {
-      const member = obj.namedChild(i);
+    for (const member of obj.namedChildren) {
       if (member?.type !== 'pair') continue;
       const key = getChildByField(member, 'key');
       const value = getChildByField(member, 'value');
@@ -2617,7 +4372,7 @@ export class TreeSitterExtractor {
         // the generated hook still bridges to it, and walk the call so its handler
         // factory (and any inline transform) is captured as an outgoing edge.
         const epNode = this.createNode('function', this.objectKeyName(key), value, {
-          signature: getNodeText(value, this.source).slice(0, 80),
+          signature: sliceUnits(getNodeText(value, this.source), 80),
         });
         if (epNode) {
           this.nodeStack.push(epNode.id);
@@ -2636,14 +4391,12 @@ export class TreeSitterExtractor {
   private rtkEndpointHandler(callNode: SyntaxNode): SyntaxNode | null {
     const args = getChildByField(callNode, 'arguments');
     if (!args) return null;
-    for (let i = 0; i < args.namedChildCount; i++) {
-      const arg = args.namedChild(i);
+    for (const arg of namedChildrenOf(args)) {
       if (arg?.type !== 'object' && arg?.type !== 'object_expression') continue;
       let queryFn: SyntaxNode | null = null;
       let query: SyntaxNode | null = null;
       let firstFn: SyntaxNode | null = null;
-      for (let j = 0; j < arg.namedChildCount; j++) {
-        const member = arg.namedChild(j);
+      for (const member of arg.namedChildren) {
         // The handler may be `queryFn: () => …` / `query: () => …` (pair) or the
         // method-shorthand `query(arg) { … }` / `queryFn(arg) { … }`.
         let fn: SyntaxNode | null = null;
@@ -2683,8 +4436,7 @@ export class TreeSitterExtractor {
    * ordinary destructures stay unextracted.
    */
   private extractRtkHookBindings(pattern: SyntaxNode, isExported: boolean): void {
-    for (let i = 0; i < pattern.namedChildCount; i++) {
-      const binding = pattern.namedChild(i);
+    for (const binding of pattern.namedChildren) {
       if (binding?.type !== 'shorthand_property_identifier_pattern') continue;
       const name = getNodeText(binding, this.source);
       if (!RTK_HOOK_NAME_RE.test(name)) continue;
@@ -2717,8 +4469,7 @@ export class TreeSitterExtractor {
    *  actions) from a Pinia SETUP store's all-shorthand `return { foo, bar }`
    *  (whose functions are body-local consts, walked normally instead). */
   private objectHasInlineFunctions(obj: SyntaxNode): boolean {
-    for (let i = 0; i < obj.namedChildCount; i++) {
-      const member = obj.namedChild(i);
+    for (const member of namedChildrenOf(obj)) {
       if (member?.type === 'method_definition') return true;
       if (member?.type === 'pair') {
         const v = getChildByField(member, 'value');
@@ -2746,11 +4497,9 @@ export class TreeSitterExtractor {
     const args = getChildByField(callNode, 'arguments');
     if (!args) return [];
     const objects: SyntaxNode[] = [];
-    for (let i = 0; i < args.namedChildCount; i++) {
-      const arg = args.namedChild(i);
+    for (const arg of args.namedChildren) {
       if (arg?.type !== 'object' && arg?.type !== 'object_expression') continue;
-      for (let j = 0; j < arg.namedChildCount; j++) {
-        const member = arg.namedChild(j);
+      for (const member of arg.namedChildren) {
         if (member?.type !== 'pair') continue;
         const key = getChildByField(member, 'key');
         if (!key || !VUE_STORE_COLLECTION_NAMES.has(getNodeText(key, this.source))) continue;
@@ -2766,18 +4515,21 @@ export class TreeSitterExtractor {
   /** Extract the methods of a store-config object's `actions`/`mutations`/`getters`
    *  properties. Used for the canonical Vuex MODULE shape `export default {
    *  namespaced, actions: {…}, mutations: {…} }` — object-literal methods aren't
-   *  otherwise extracted, so the actions/mutations would never be nodes. */
-  private extractStoreCollectionMethods(configObj: SyntaxNode): void {
-    for (let j = 0; j < configObj.namedChildCount; j++) {
-      const member = configObj.namedChild(j);
+   *  otherwise extracted, so the actions/mutations would never be nodes. Returns
+   *  whether the object has such a collection. */
+  private extractStoreCollectionMethods(configObj: SyntaxNode): boolean {
+    let found = false;
+    for (const member of configObj.namedChildren) {
       if (member?.type !== 'pair') continue;
       const key = getChildByField(member, 'key');
       if (!key || !VUE_STORE_COLLECTION_NAMES.has(getNodeText(key, this.source))) continue;
       const value = getChildByField(member, 'value');
       if (value && (value.type === 'object' || value.type === 'object_expression')) {
         this.extractObjectLiteralFunctions(value);
+        found = true;
       }
     }
+    return found;
   }
 
   /** The SETUP function of a Pinia setup store (`defineStore('id', () => {…})`)
@@ -2790,8 +4542,7 @@ export class TreeSitterExtractor {
     if (!callee || callee.type !== 'identifier' || getNodeText(callee, this.source) !== 'defineStore') return null;
     const args = getChildByField(callNode, 'arguments');
     if (!args) return null;
-    for (let i = 0; i < args.namedChildCount; i++) {
-      const arg = args.namedChild(i);
+    for (const arg of namedChildrenOf(args)) {
       if (arg?.type !== 'arrow_function' && arg?.type !== 'function_expression') continue;
       const body = getChildByField(arg, 'body');
       if (body?.type === 'statement_block') return arg; // block body ⇒ setup form
@@ -2806,14 +4557,12 @@ export class TreeSitterExtractor {
   private extractPiniaSetupBody(setupFn: SyntaxNode): void {
     const body = getChildByField(setupFn, 'body');
     if (!body || body.type !== 'statement_block') return;
-    for (let i = 0; i < body.namedChildCount; i++) {
-      const stmt = body.namedChild(i);
+    for (const stmt of body.namedChildren) {
       if (!stmt) continue;
       if (stmt.type === 'function_declaration') {
         this.extractFunction(stmt);
       } else if (this.extractor!.variableTypes.includes(stmt.type)) {
-        for (let j = 0; j < stmt.namedChildCount; j++) {
-          const decl = stmt.namedChild(j);
+        for (const decl of stmt.namedChildren) {
           if (decl?.type !== 'variable_declarator') continue;
           const v = getChildByField(decl, 'value');
           if (v?.type === 'arrow_function' || v?.type === 'function_expression') {
@@ -2829,9 +4578,16 @@ export class TreeSitterExtractor {
    *
    * Extracts top-level and module-level variable declarations.
    * Captures the variable name and first 100 chars of initializer in signature for searchability.
+   *
+   * Returns the initializers it walked under the symbol they declare — a
+   * constant's or a variable's (#693), a component wrapper's — whose
+   * function-as-value candidates that walk already took for the symbol. The
+   * caller's scan of the declaration skips them: it would take each again for
+   * the file, as a second reference to the same function from the same spot.
    */
-  private extractVariable(node: SyntaxNode): void {
-    if (!this.extractor) return;
+  private extractVariable(node: SyntaxNode): Set<number> | undefined {
+    if (!this.extractor) return undefined;
+    let walked: Set<number> | undefined;
 
     // Different languages have different variable declaration structures
     // TypeScript/JavaScript: lexical_declaration contains variable_declarator children
@@ -2849,8 +4605,7 @@ export class TreeSitterExtractor {
         this.language === 'arkts') {
       // Handle lexical_declaration and variable_declaration
       // These contain one or more variable_declarator children
-      for (let i = 0; i < node.namedChildCount; i++) {
-        const child = node.namedChild(i);
+      for (const child of namedChildrenOf(node)) {
         if (child?.type === 'variable_declarator') {
           const nameNode = getChildByField(child, 'name');
           const valueNode = getChildByField(child, 'value');
@@ -2866,6 +4621,14 @@ export class TreeSitterExtractor {
               if (nameNode.type === 'object_pattern' && valueNode?.type === 'identifier') {
                 this.extractRtkHookBindings(nameNode, isExported);
               }
+              // A pattern declares no symbol of its own, but its initializer
+              // (and any default value in the pattern) still runs. Walk the
+              // declarator the way a function body walks it, with the
+              // enclosing scope on the stack: the file for module code, which
+              // a `<script setup>` block hands to its component. Without this
+              // `const { data } = useFetch()` recorded no call at all (#2340).
+              // Mirrored in the kernel (tsjs/extractors.rs extract_variable).
+              this.visitFunctionBody(child, '');
               continue;
             }
             const name = getNodeText(nameNode, this.source);
@@ -2876,8 +4639,7 @@ export class TreeSitterExtractor {
             }
 
             // Capture first 100 chars of initializer for context (stored in signature for searchability)
-            const initValue = valueNode ? getNodeText(valueNode, this.source).slice(0, 100) : undefined;
-            const initSignature = initValue ? `= ${initValue}${initValue.length >= 100 ? '...' : ''}` : undefined;
+            const initSignature = initSignatureOf(valueNode ? getNodeText(valueNode, this.source) : undefined);
 
             // React HOC-wrapped components (`forwardRef`/`memo`/`styled`) — see
             // reactComponentHoc. The initializer is a call / tagged-template (not
@@ -2895,6 +4657,7 @@ export class TreeSitterExtractor {
                   signature: initSignature,
                   isExported,
                 });
+                if (!hoc.inner) (walked ??= new Set()).add(valueNode.id);
                 continue;
               }
             }
@@ -2908,6 +4671,21 @@ export class TreeSitterExtractor {
             // Extract type annotation references (e.g., const x: ITextModel = ...)
             if (varNode) {
               this.extractVariableTypeAnnotation(child, varNode.id);
+              // The literal's data members: a node for each documented one,
+              // and the names of the rest (#3408).
+              this.extractObjectDataMembers(valueNode ?? null, varNode);
+            }
+
+            // A named object literal owns its function members, exported or
+            // not (#2300): `const api = { load() {…} }` gives `api::load`, and
+            // the calls written in a member are the member's. The rest of the
+            // literal is walked under the owner. (The same literal inside a
+            // function or an IIFE goes through visitFunctionBody.)
+            const ownedObject = varNode ? this.ownedObjectValue(valueNode) : null;
+            if (varNode && ownedObject) {
+              this.extractOwnedObjectMembers(ownedObject, varNode.id, true, false);
+              (walked ??= new Set()).add(ownedObject.id);
+              continue;
             }
 
             // Exported const object-of-functions — extract each function-valued
@@ -2993,6 +4771,7 @@ export class TreeSitterExtractor {
               if (varNode) this.nodeStack.push(varNode.id);
               this.visitFunctionBody(valueNode, '');
               if (varNode) this.nodeStack.pop();
+              if (varNode) (walked ??= new Set()).add(valueNode.id);
             }
 
             if (extractObjectMethods && objectOfFns) {
@@ -3022,8 +4801,7 @@ export class TreeSitterExtractor {
         const name = getNodeText(left, this.source);
         // Skip if name starts with lowercase and looks like a function call result
         // Python constants are usually UPPER_CASE
-        const initValue = right ? getNodeText(right, this.source).slice(0, 100) : undefined;
-        const initSignature = initValue ? `= ${initValue}${initValue.length >= 100 ? '...' : ''}` : undefined;
+        const initSignature = initSignatureOf(right ? getNodeText(right, this.source) : undefined);
 
         assigned = this.createNode(kind, name, node, {
           docstring,
@@ -3041,13 +4819,16 @@ export class TreeSitterExtractor {
         if (assigned) this.nodeStack.push(assigned.id);
         this.visitFunctionBody(right, '');
         if (assigned) this.nodeStack.pop();
+        if (assigned) (walked ??= new Set()).add(right.id);
       }
     } else if (this.language === 'go') {
       // Go: var_declaration, short_var_declaration, const_declaration
-      // These can have multiple identifiers on the left
-      const specs = node.namedChildren.filter(c =>
-        c.type === 'var_spec' || c.type === 'const_spec'
-      );
+      // These can have multiple identifiers on the left. A `var ( … )` group
+      // wraps its specs in a `var_spec_list`; a `const ( … )` group holds them
+      // directly.
+      const specs = node.namedChildren
+        .flatMap((c) => (c.type === 'var_spec_list' ? c.namedChildren : [c]))
+        .filter((c) => c.type === 'var_spec' || c.type === 'const_spec');
 
       for (const spec of specs) {
         const nameNode = spec.namedChild(0);
@@ -3055,12 +4836,18 @@ export class TreeSitterExtractor {
         if (nameNode && nameNode.type === 'identifier') {
           const name = getNodeText(nameNode, this.source);
           const valueNode = spec.namedChildCount > 1 ? spec.namedChild(spec.namedChildCount - 1) : null;
-          const initValue = valueNode ? getNodeText(valueNode, this.source).slice(0, 100) : undefined;
-          const initSignature = initValue ? `= ${initValue}${initValue.length >= 100 ? '...' : ''}` : undefined;
+          const initSignature = initSignatureOf(valueNode ? getNodeText(valueNode, this.source) : undefined);
 
+          // A member of a `const ( … )` or `var ( … )` group has its own doc
+          // comment beside it in the parentheses; one without keeps the group's.
+          // Exported by its own name's case, read from the spec: the
+          // declaration around it has no name, so `var Hook = …` and
+          // `const Limit = 3` read as unexported and `a.Hook()` from another
+          // package linked to nothing.
           varNode = this.createNode(node.type === 'const_declaration' ? 'constant' : 'variable', name, spec, {
-            docstring,
+            docstring: this.docstringFor(spec) ?? docstring,
             signature: initSignature,
+            isExported: this.extractor.isExported?.(spec, this.source),
           });
         }
         // Walk the initializer so composite literals and calls in a
@@ -3077,6 +4864,7 @@ export class TreeSitterExtractor {
           if (varNode) this.nodeStack.push(varNode.id);
           this.visitFunctionBody(valueField, varNode?.id ?? '');
           if (varNode) this.nodeStack.pop();
+          if (varNode) (walked ??= new Set()).add(valueField.id);
         }
       }
 
@@ -3093,8 +4881,7 @@ export class TreeSitterExtractor {
 
           for (const id of identifiers) {
             const name = getNodeText(id, this.source);
-            const initValue = right ? getNodeText(right, this.source).slice(0, 100) : undefined;
-            const initSignature = initValue ? `= ${initValue}${initValue.length >= 100 ? '...' : ''}` : undefined;
+            const initSignature = initSignatureOf(right ? getNodeText(right, this.source) : undefined);
 
             this.createNode('variable', name, node, {
               docstring,
@@ -3130,12 +4917,11 @@ export class TreeSitterExtractor {
         // variable node. Function-valued members were handled above.
         if (target.receiver || node.type === 'assignment_statement') return;
 
-        const initValue = valueNode ? getNodeText(valueNode, this.source).slice(0, 100) : undefined;
-        const initSignature = initValue ? `= ${initValue}${initValue.length >= 100 ? '...' : ''}` : undefined;
+        const initSignature = initSignatureOf(valueNode ? getNodeText(valueNode, this.source) : undefined);
         this.createNode(kind, target.name, nameNode, { docstring, signature: initSignature, isExported });
       });
-    } else if (this.language === 'c') {
-      // C: a `declaration` node's name nests inside the `declarator` field —
+    } else if (this.language === 'c' || this.language === 'objc') {
+      // C and Objective-C: a `declaration` node's name nests inside the `declarator` field —
       // `init_declarator` (with value) or bare/pointer/array declarators (no
       // value); a `function_declarator` is a prototype, not a variable. The
       // generic fallback below only finds a *direct* identifier child, which C
@@ -3146,8 +4932,7 @@ export class TreeSitterExtractor {
       // block-local). C allows several declarators per declaration
       // (`int a = 1, b = 2;`), so iterate them.
       if (!hasFunctionAncestor(node)) {
-        for (let i = 0; i < node.namedChildCount; i++) {
-          const child = node.namedChild(i);
+        for (const child of namedChildrenOf(node)) {
           if (!child) continue;
           // Accept only `init_declarator` (has a value) and pointer/array
           // declarators. A *bare* `identifier` declarator is deliberately
@@ -3158,11 +4943,15 @@ export class TreeSitterExtractor {
           // a spurious type-named global for every macro-prefixed prototype in a
           // header. Those misparses are always bare identifiers; real
           // consts/tables always carry an initializer. The only legit loss is
-          // uninitialized scalar globals (`static int g;`).
+          // uninitialized scalar globals (`static int g;`). Objective-C keeps
+          // them, as it did before it shared this branch: until then it read
+          // nothing but bare identifiers, and missed every
+          // `NSString *const kKey = @"…";`.
           if (
             child.type !== 'init_declarator' &&
             child.type !== 'pointer_declarator' &&
-            child.type !== 'array_declarator'
+            child.type !== 'array_declarator' &&
+            !(this.language === 'objc' && child.type === 'identifier')
           ) {
             continue;
           }
@@ -3172,10 +4961,7 @@ export class TreeSitterExtractor {
           if (!name) continue;
           const valueNode =
             child.type === 'init_declarator' ? getChildByField(child, 'value') : null;
-          const initValue = valueNode ? getNodeText(valueNode, this.source).slice(0, 100) : undefined;
-          const initSignature = initValue
-            ? `= ${initValue}${initValue.length >= 100 ? '...' : ''}`
-            : undefined;
+          const initSignature = initSignatureOf(valueNode ? getNodeText(valueNode, this.source) : undefined);
           this.createNode(kind, name, child, { docstring, signature: initSignature, isExported });
         }
       }
@@ -3195,9 +4981,10 @@ export class TreeSitterExtractor {
       // Generic fallback for other languages
       // Try to find identifier children
       const nameField = getChildByField(node, 'name');
+      // A Rust impl's associated const is its type's (`Limits::MAX`), as its methods are.
+      const owner = this.language === 'rust' ? rustImplItemOwner(node, this.source) : undefined;
       let declared: Node | null = null;
-      for (let i = 0; i < node.namedChildCount; i++) {
-        const child = node.namedChild(i);
+      for (const child of node.namedChildren) {
         if (child?.type === 'identifier' || child?.type === 'variable_declarator') {
           const name = child.type === 'identifier'
             ? getNodeText(child, this.source)
@@ -3207,6 +4994,7 @@ export class TreeSitterExtractor {
             const created = this.createNode(kind, name, child, {
               docstring,
               isExported,
+              ...(owner !== undefined ? { qualifiedName: `${owner}::${name}` } : {}),
             });
             if (created && nameField && child.startIndex === nameField.startIndex) {
               declared = created;
@@ -3226,9 +5014,11 @@ export class TreeSitterExtractor {
           if (declared) this.nodeStack.push(declared.id);
           this.visitFunctionBody(valueNode, '');
           if (declared) this.nodeStack.pop();
+          if (declared) (walked ??= new Set()).add(valueNode.id);
         }
       }
     }
+    return walked;
   }
 
   /** Resolve a Lua assignment target into its callable name and optional table receiver. */
@@ -3271,7 +5061,7 @@ export class TreeSitterExtractor {
     docstring?: string
   ): void {
     if (!this.extractor) return;
-    const signature = this.extractor.getSignature?.(node, this.source);
+    const signature = this.extractor.getSignature?.(node, this.signatureSource);
     const extra: Partial<Node> = { docstring, signature };
     if (receiver) extra.qualifiedName = this.composeReceiverQualifiedName(receiver, name);
     else extra.isExported = this.extractor.isExported?.(node, this.source);
@@ -3334,9 +5124,23 @@ export class TreeSitterExtractor {
       if (typeChild) {
         // Extract struct embedding (e.g. Go: `type DB struct { *Head; Queryable }`)
         this.extractInheritance(typeChild, aggregateNode.id);
+        this.extractCMemberTypeRefs(typeChild, aggregateNode);
+        // A Go struct references the types its fields are declared with, as
+        // the struct: Go fields mint no nodes, and impact never climbs from a
+        // member to its container (Dart's fields are the same, #2327).
+        if (this.language === 'go') {
+          for (const type of goStructFieldTypeNames(node, this.source)) {
+            this.unresolvedReferences.push({
+              fromNodeId: aggregateNode.id,
+              referenceName: getNodeText(type, this.source),
+              referenceKind: 'references',
+              line: type.startPosition.row + 1,
+              column: type.startPosition.column,
+            });
+          }
+        }
         const body = getChildByField(typeChild, this.extractor.bodyField) || typeChild;
-        for (let i = 0; i < body.namedChildCount; i++) {
-          const child = body.namedChild(i);
+        for (const child of body.namedChildren) {
           if (child) this.visitNode(child);
         }
       }
@@ -3356,8 +5160,7 @@ export class TreeSitterExtractor {
           ?? getChildByField(innerEnum, this.extractor.bodyField);
         if (body) {
           const memberTypes = this.extractor.enumMemberTypes;
-          for (let i = 0; i < body.namedChildCount; i++) {
-            const child = body.namedChild(i);
+          for (const child of body.namedChildren) {
             if (!child) continue;
             if (memberTypes?.includes(child.type)) {
               this.extractEnumMembers(child);
@@ -3383,15 +5186,28 @@ export class TreeSitterExtractor {
       // impl-navigation can see the contract. Go has no `implements` keyword, so
       // without the interface's method set there's nothing to match against.
       if (this.language === 'go' && typeChild) {
-        this.extractGoInterfaceMethods(typeChild, interfaceNode.id);
+        this.extractGoInterfaceMethods(typeChild, interfaceNode.id, node);
       }
       return true;
     }
 
+    const owner = this.language === 'rust' ? rustImplItemOwner(node, this.source) : undefined;
     const typeAliasNode = this.createNode('type_alias', name, node, {
       docstring,
       isExported,
+      // A Rust alias is private to its module unless `pub` (any form): the
+      // resolver keeps a private one to its own module (isRustNameInScope).
+      ...(this.language === 'rust' ? { visibility: this.extractor.getVisibility?.(node) } : {}),
+      // An impl's associated type is its type's (`ValueHint::Err`), named only
+      // through a path, never bare (isRustAssociatedItem).
+      ...(owner !== undefined ? { qualifiedName: `${owner}::${name}` } : {}),
     });
+
+    // A C or C++ alias references what it names, so a change to a struct
+    // reaches the members declared through `typedef struct redisObject robj;`.
+    if (typeAliasNode && (this.language === 'c' || this.language === 'cpp' || this.language === 'objc')) {
+      this.pushCTypeRefs(cAliasTypeNames(node, name, this.source), typeAliasNode);
+    }
 
     // Extract type references from the alias value (e.g., `type X = ITextModel | null`)
     if (typeAliasNode && this.TYPE_ANNOTATION_LANGUAGES.has(this.language)) {
@@ -3410,6 +5226,24 @@ export class TreeSitterExtractor {
           // entry's string-literal name as a searchable member (issue #634).
           this.extractTsTupleContractNames(value, typeAliasNode);
         }
+      } else if (this.language === 'go') {
+        // Go's `type Event = mvccpb.Event` names its type in the `type` field,
+        // and so does a defined type, `type WatchChan <-chan WatchResponse`.
+        for (const type of goAliasTypeNames(node, this.source)) {
+          this.unresolvedReferences.push({
+            fromNodeId: typeAliasNode.id,
+            referenceName: getNodeText(type, this.source),
+            referenceKind: 'references',
+            line: type.startPosition.row + 1,
+            column: type.startPosition.column,
+          });
+        }
+      } else if (this.language === 'dart') {
+        // A Dart typedef has no fields either: the type it aliases is the
+        // rest of the declaration, `void Function(Report r)` in `typedef
+        // ReportCallback = void Function(Report r);`, or a legacy one's
+        // return and parameter types (#2327).
+        pushDartTypeAliasRefs(node, typeAliasNode.id, (ref) => this.unresolvedReferences.push(ref));
       }
     }
     return false;
@@ -3420,20 +5254,33 @@ export class TreeSitterExtractor {
    * contained by the interface (e.g. `Marshal`, `Unmarshal` of a `Core`
    * interface). tree-sitter-go names these `method_elem` (newer) or
    * `method_spec` (older). Embedded interfaces (`Reader` inside `ReadWriter`)
-   * are `type_identifier`s, not methods, and are left to inheritance extraction.
+   * are `type_elem`s, not methods, and are left to inheritance extraction.
+   * Each method references the types its signature names, as a function does
+   * (`decl` declares the interface): a call through the interface reaches the
+   * method, so impact on a type reaches its callers.
    */
-  private extractGoInterfaceMethods(interfaceType: SyntaxNode, ifaceId: string): void {
+  private extractGoInterfaceMethods(interfaceType: SyntaxNode, ifaceId: string, decl: SyntaxNode): void {
     this.nodeStack.push(ifaceId);
-    for (let i = 0; i < interfaceType.namedChildCount; i++) {
-      const m = interfaceType.namedChild(i);
+    for (const m of interfaceType.namedChildren) {
       if (!m || (m.type !== 'method_elem' && m.type !== 'method_spec')) continue;
       const nameNode = getChildByField(m, 'name') ?? m.namedChild(0);
       if (!nameNode) continue;
       const mname = getNodeText(nameNode, this.source);
       if (mname) {
-        this.createNode('method', mname, m, {
-          signature: this.extractor?.getSignature?.(m, this.source),
+        const methodNode = this.createNode('method', mname, m, {
+          signature: this.extractor?.getSignature?.(m, this.signatureSource),
         });
+        if (methodNode) {
+          for (const type of goInterfaceMethodTypeNames(m, decl, this.source)) {
+            this.unresolvedReferences.push({
+              fromNodeId: methodNode.id,
+              referenceName: getNodeText(type, this.source),
+              referenceKind: 'references',
+              line: type.startPosition.row + 1,
+              column: type.startPosition.column,
+            });
+          }
+        }
       }
     }
     this.nodeStack.pop();
@@ -3451,8 +5298,7 @@ export class TreeSitterExtractor {
     if (value.type === 'object_type') {
       objectTypes.push(value);
     } else if (value.type === 'intersection_type') {
-      for (let i = 0; i < value.namedChildCount; i++) {
-        const op = value.namedChild(i);
+      for (const op of value.namedChildren) {
         if (op && op.type === 'object_type') objectTypes.push(op);
       }
     } else {
@@ -3461,8 +5307,7 @@ export class TreeSitterExtractor {
 
     this.nodeStack.push(typeAliasNode.id);
     for (const objType of objectTypes) {
-      for (let i = 0; i < objType.namedChildCount; i++) {
-        const child = objType.namedChild(i);
+      for (const child of objType.namedChildren) {
         if (!child) continue;
         if (child.type !== 'property_signature' && child.type !== 'method_signature') continue;
 
@@ -3527,8 +5372,7 @@ export class TreeSitterExtractor {
     const collectTuples = (n: SyntaxNode, depth: number): void => {
       if (depth > 6) return; // a type expression is shallow; cap defensively
       if (n.type === 'tuple_type') tuples.push(n);
-      for (let i = 0; i < n.namedChildCount; i++) {
-        const c = n.namedChild(i);
+      for (const c of n.namedChildren) {
         if (c) collectTuples(c, depth + 1);
       }
     };
@@ -3537,13 +5381,11 @@ export class TreeSitterExtractor {
 
     this.nodeStack.push(typeAliasNode.id);
     for (const tuple of tuples) {
-      for (let i = 0; i < tuple.namedChildCount; i++) {
-        const entry = tuple.namedChild(i);
+      for (const entry of tuple.namedChildren) {
         if (!entry || entry.type !== 'generic_type') continue;
         const typeArgs = getChildByField(entry, 'type_arguments');
         if (!typeArgs) continue;
-        for (let j = 0; j < typeArgs.namedChildCount; j++) {
-          const arg = typeArgs.namedChild(j);
+        for (const arg of typeArgs.namedChildren) {
           if (!arg || arg.type !== 'literal_type') continue;
           // literal_type wraps the actual literal; only a string is a name.
           const strNode = arg.namedChild(0);
@@ -3553,7 +5395,7 @@ export class TreeSitterExtractor {
             .replace(/^['"`]/, '')
             .replace(/['"`]$/, '');
           if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name)) continue;
-          const signature = getNodeText(entry, this.source).replace(/\s+/g, ' ').trim().slice(0, 120);
+          const signature = sliceUnits(getNodeText(entry, this.source).replace(/\s+/g, ' ').trim(), 120);
           this.createNode('method', name, entry, {
             signature,
             qualifiedName: `${typeAliasNode.name}::${name}`,
@@ -3572,8 +5414,7 @@ export class TreeSitterExtractor {
   private isTsFunctionTypedProperty(propertySignature: SyntaxNode): boolean {
     const typeAnno = getChildByField(propertySignature, 'type');
     if (!typeAnno) return false;
-    for (let i = 0; i < typeAnno.namedChildCount; i++) {
-      const inner = typeAnno.namedChild(i);
+    for (const inner of namedChildrenOf(typeAnno)) {
       if (inner && inner.type === 'function_type') return true;
     }
     return false;
@@ -3594,11 +5435,12 @@ export class TreeSitterExtractor {
   private extractImport(node: SyntaxNode): void {
     if (!this.extractor) return;
 
-    const importText = getNodeText(node, this.source).trim();
+    const statementSource = this.importSource(node);
+    const importText = getNodeText(node, statementSource).trim();
 
     // Try language-specific hook first
     if (this.extractor.extractImport) {
-      const info = this.extractor.extractImport(node, this.source);
+      const info = this.extractor.extractImport(node, statementSource);
       if (info) {
         this.createNode('import', info.moduleName, node, {
           signature: info.signature,
@@ -3684,8 +5526,7 @@ export class TreeSitterExtractor {
           column: dotted.startPosition.column,
         });
       };
-      for (let i = 0; i < node.namedChildCount; i++) {
-        const child = node.namedChild(i);
+      for (const child of node.namedChildren) {
         if (child?.type === 'dotted_name') {
           this.createNode('import', getNodeText(child, this.source), node, {
             signature: importText,
@@ -3896,8 +5737,7 @@ export class TreeSitterExtractor {
           break;
         }
         case 'use_list':
-          for (let i = 0; i < n.namedChildCount; i++) {
-            const c = n.namedChild(i);
+          for (const c of n.namedChildren) {
             if (c) collect(c, prefix);
           }
           break;
@@ -3910,8 +5750,7 @@ export class TreeSitterExtractor {
         // use_wildcard → no specific binding to link.
       }
     };
-    for (let i = 0; i < node.namedChildCount; i++) {
-      const c = node.namedChild(i);
+    for (const c of node.namedChildren) {
       if (c) collect(c, '');
     }
     for (const p of paths) {
@@ -4080,8 +5919,7 @@ export class TreeSitterExtractor {
       this.erlangAtomMacros = new Map<string, string>();
       let root: SyntaxNode = target;
       while (root.parent) root = root.parent;
-      for (let i = 0; i < root.namedChildCount; i++) {
-        const form = root.namedChild(i);
+      for (const form of root.namedChildren) {
         if (form?.type !== 'pp_define') continue;
         const lhs = getChildByField(form, 'lhs');
         const defName = lhs ? getChildByField(lhs, 'name') : null;
@@ -4136,6 +5974,31 @@ export class TreeSitterExtractor {
     const callerId = this.nodeStack[this.nodeStack.length - 1];
     if (!callerId) return;
 
+    // CFML `cfinclude(template="x.cfm")` includes a template, as `include
+    // "x.cfm";` does (#2651): an import of the file, never a call.
+    if (this.language === 'cfscript' && isCfIncludeCall(node, this.source)) {
+      this.extractImport(node);
+      return;
+    }
+
+    // CFML `createObject("component", "a.b.Batch")` makes an instance of the
+    // component, as `new a.b.Batch()` does (#2652): an instantiation of it,
+    // under the path as written, which the resolver reads as `extends`'
+    // component paths. Not a call: createObject is the engine's own function.
+    if (this.language === 'cfscript') {
+      const created = cfmlCreatedComponent(node, this.source);
+      if (created) {
+        this.unresolvedReferences.push({
+          fromNodeId: callerId,
+          referenceName: created,
+          referenceKind: 'instantiates',
+          line: node.startPosition.row + 1,
+          column: node.startPosition.column,
+        });
+        return;
+      }
+    }
+
     // VB.NET: `foo(args)` is syntactically ambiguous between a call and an
     // index read, so the grammar parses non-empty parens as
     // array_access_expression (field `array`, not `function`) — even Roslyn
@@ -4166,6 +6029,15 @@ export class TreeSitterExtractor {
         }
       } else if (fn.type === 'identifier') {
         calleeName = getNodeText(fn, this.source);
+      } else if (fn.type === 'with_member_access_expression') {
+        // `.Run()` in a `With x` block is `x.Run()`; through a longer path
+        // (`Me._h`, `{T}` for `With DirectCast(o, T)`) the resolver types each link.
+        const member = fn.namedChild(0);
+        const target = this.vbWithTarget(fn);
+        const receiver = target ? this.vbReceiverPath(target) : null;
+        if (member?.type !== 'identifier' || !receiver || VB_NON_TYPE_RECEIVERS.test(receiver.split('.')[0]!)) return;
+        const memberName = getNodeText(member, this.source);
+        calleeName = /^(?:me|mybase|myclass)$/i.test(receiver) ? memberName : `${receiver}.${memberName}`;
       } else {
         return; // parenthesized/chained receivers: no static name to link
       }
@@ -4228,8 +6100,7 @@ export class TreeSitterExtractor {
           }
           // Arity from the call site's own argument list — part of the callee's
           // identity, and what disambiguates `f/1` from `f/2` (#1610).
-          const callArgsNode = getChildByField(node, 'args');
-          const callArity = callArgsNode ? callArgsNode.namedChildCount : 0;
+          const callArity = namedArgCount(getChildByField(node, 'args'));
           this.unresolvedReferences.push({
             fromNodeId: callerId,
             referenceName: `${calleeName}/${callArity}`,
@@ -4296,7 +6167,7 @@ export class TreeSitterExtractor {
               // qualified matcher then resolves it only when the module
               // defines exactly one arity of that name.
               const mfaList = argExprs[i + 2];
-              const arityTail = mfaList?.type === 'list' ? `/${mfaList.namedChildCount}` : '';
+              const arityTail = mfaList?.type === 'list' ? `/${namedArgCount(mfaList)}` : '';
               this.unresolvedReferences.push({
                 fromNodeId: callerId,
                 referenceName: (isLocalModule ? erlAtom(f) : `${erlAtom(m)}::${erlAtom(f)}`) + arityTail,
@@ -4406,9 +6277,14 @@ export class TreeSitterExtractor {
       }
       const SKIP_RECEIVERS = new Set(['self', 'super']);
       const skip = SKIP_RECEIVERS.has(receiverName);
+      // A call on what `Foo.new(…)` / `Billing::Card.new` made is a call on an
+      // instance of that class: recorded as `new Foo().bar`, the shape a
+      // constructed receiver has in every language, rather than the receiver's
+      // text with its arguments in it (#684).
+      const constructed = rubyConstructedClass(receiverNode, this.source);
       this.unresolvedReferences.push({
         fromNodeId: callerId,
-        referenceName: skip ? methodName : `${receiverName}.${methodName}`,
+        referenceName: skip ? methodName : constructed ? `new ${constructed}().${methodName}` : `${receiverName}.${methodName}`,
         referenceKind: 'calls',
         line,
         column,
@@ -4417,7 +6293,10 @@ export class TreeSitterExtractor {
       // — is itself a dependency on that constant; emit a `references` ref so a
       // class used only via its class methods still records a dependent (the edge
       // the old receiver-only callee happened to provide, now made explicit).
-      if (!skip && receiverNode.type === 'constant') {
+      // So is one written with its namespace, `Billing::ChargeCard.call` or
+      // `::Foo.call` (#2503), under the receiver as written; a path through a
+      // value (`obj::Thing`, `self.class::LIMIT`) names no constant.
+      if (!skip && isRubyConstantPath(receiverNode)) {
         this.unresolvedReferences.push({
           fromNodeId: callerId,
           referenceName: receiverName,
@@ -4479,8 +6358,7 @@ export class TreeSitterExtractor {
       // arguments.
       const emitThisHandlers = (args: SyntaxNode | null): void => {
         if (!args) return;
-        for (let j = 0; j < args.namedChildCount; j++) {
-          const arg = args.namedChild(j);
+        for (const arg of args.namedChildren) {
           if (arg?.type !== 'member_expression') continue;
           const obj = getChildByField(arg, 'object');
           const prop = getChildByField(arg, 'property');
@@ -4508,8 +6386,9 @@ export class TreeSitterExtractor {
             column: node.startPosition.column,
           });
         }
-        for (let i = 0; i < node.childCount; i++) {
-          const child = node.child(i);
+        let i = -1;
+        for (const child of childrenOf(node)) {
+          i++;
           if (!child || child.type !== 'property_identifier') continue;
           emitAttr(child);
           if (/^on[A-Z]/.test(getNodeText(child, this.source))) {
@@ -4601,6 +6480,10 @@ export class TreeSitterExtractor {
 
     // Get the function/method being called
     let calleeName = '';
+    // Where the call's reference sits: the call itself, or the callee an
+    // `await` was peeled off (`await f<T>(x)` starts at `await`; the call to
+    // `f` starts where `f` does, as in `await f(x)`).
+    let refStart = node.startPosition;
 
     // Java/Kotlin method_invocation has 'object' + 'name' fields instead of 'function'
     // PHP member_call_expression has 'object' + 'name', scoped_call_expression has 'scope' + 'name'
@@ -4717,8 +6600,8 @@ export class TreeSitterExtractor {
         // (the most common form: `addObject:`, `storeImage:`, …) was named
         // without the colon and never matched its `storeImage:` method.
         let hasColon = false;
-        for (let i = 0; i < node.childCount; i++) {
-          if (node.child(i)?.type === ':') { hasColon = true; break; }
+        for (const child of childrenOf(node)) {
+          if (child.type === ':') { hasColon = true; break; }
         }
         const methodName: string = hasColon
           ? methodKeywords.map((k) => `${k}:`).join('')
@@ -4767,8 +6650,8 @@ export class TreeSitterExtractor {
               }
             }
             let innerColon = false;
-            for (let i = 0; i < receiverField.childCount; i++) {
-              if (receiverField.child(i)?.type === ':') { innerColon = true; break; }
+            for (const child of childrenOf(receiverField)) {
+              if (child.type === ':') { innerColon = true; break; }
             }
             const innerSelector = innerColon ? innerKw.map((k) => `${k}:`).join('') : innerKw[0];
             calleeName = innerSelector ? `${innerRecvName}.${innerSelector}().${methodName}` : methodName;
@@ -4780,7 +6663,31 @@ export class TreeSitterExtractor {
         }
       }
     } else {
-      const func = getChildByField(node, 'function') || node.namedChild(0);
+      let func = getChildByField(node, 'function') || node.namedChild(0);
+      if (func && (this.language === 'typescript' || this.language === 'tsx' || this.language === 'arkts')) {
+        const peeled = peelTsPrefixedCallee(func);
+        if (peeled !== func) refStart = peeled.startPosition;
+        func = peeled;
+      }
+
+      if (func && this.language === 'swift') {
+        // `-(a + b)`: an operator token applied to a parenthesized value
+        // leaves the call with no callee node, only its arguments — which
+        // must not be read as a callee name. (`!(x)` keeps its `bang` callee:
+        // a project may declare a `prefix func !` for its own types.)
+        // Mirrored in the kernel's extract_call (swift.rs).
+        if (func.type === 'call_suffix') return;
+        func = peelSwiftCallWrappers(func, this.source);
+      }
+
+      // A Rust turbofish — `s.get::<u32>()`, `helper::<u8>()`,
+      // `Store::with_capacity::<u8>(1)` — calls the function it wraps: its type
+      // arguments are no part of the callee's name, which stayed in the ref
+      // (`s.get::<u32>`) and resolved through no strategy. Mirrored in the
+      // kernel's extract_call (rustlang.rs).
+      if (func && this.language === 'rust' && func.type === 'generic_function') {
+        func = getChildByField(func, 'function') ?? func;
+      }
 
       // C++ explicit operator call `a.operator+(b)` / `p->operator+(b)` (#1247):
       // tree-sitter-cpp can't parse an operator_name in field position, so the
@@ -4793,8 +6700,7 @@ export class TreeSitterExtractor {
       // tracked separately (#1258).
       if (this.language === 'cpp' && func) {
         let operatorName = '';
-        for (let i = 0; i < node.namedChildCount; i++) {
-          const child = node.namedChild(i);
+        for (const child of namedChildrenOf(node)) {
           if (child?.type !== 'ERROR') continue;
           const op = child.namedChildren.find((c: SyntaxNode) => c.type === 'operator_name');
           if (op) { operatorName = getNodeText(op, this.source); break; }
@@ -4860,10 +6766,15 @@ export class TreeSitterExtractor {
             // TS/JS: look through wrappers that keep the receiver the same
             // object (`(x).m()`, `x!.m()`, `(x as T).m()`, `(await f()).m()`),
             // so the branches below see the identifier / call / chain the
-            // call is really made on.
+            // call is really made on. Swift: through a prefix operator, `try`
+            // and `await` (`(!store).contains(x)`, `(try! A()).b()`).
             const receiver = rawReceiver && TS_JS_CHAIN_LANGUAGES.has(this.language)
               ? peelTsJsReceiver(rawReceiver)
-              : rawReceiver;
+              : rawReceiver && this.language === 'swift'
+                ? peelSwiftCallWrappers(rawReceiver, this.source)
+                : rawReceiver;
+            // `this.<field>[]` / `this.<name>` of a subscript receiver, set by its branch below.
+            let thisSubscript: string | null = null;
             // A LITERAL receiver — `", ".join(...)`, `"x".toUpperCase()`,
             // `5.times`, `[].concat(...)` — calls a builtin of the literal's
             // type, never a project symbol. The bare-name fallback below let
@@ -4875,6 +6786,8 @@ export class TreeSitterExtractor {
               return;
             }
             const SKIP_RECEIVERS = new Set(['self', 'this', 'cls', 'super']);
+            let constructed: string | null = null;
+            let rustChain: string | null = null;
             if (receiver && (receiver.type === 'identifier' || receiver.type === 'simple_identifier' || receiver.type === 'field_identifier')) {
               const receiverName = getNodeText(receiver, this.source);
               if (!SKIP_RECEIVERS.has(receiverName)) {
@@ -4908,11 +6821,39 @@ export class TreeSitterExtractor {
               // or unknown. Previously this collapsed to the bare method name,
               // which exact-matched whichever same-named method was nearest —
               // often the calling method itself, a self-edge not in the source.
-              // Deeper chains (`self.a.b.m()`), `self.f().m()` and parenthesized
-              // receivers keep the bare name. Mirrored in the kernel's
-              // extract_call (rustlang.rs).
+              // Mirrored in the kernel's extract_call (rustlang.rs).
               const fieldName = getNodeText(getChildByField(receiver, 'field')!, this.source);
               calleeName = `self.${fieldName}.${methodName}`;
+            } else if (this.language === 'rust' && receiver && (rustChain = rustReceiverChain(receiver, this.source)) !== null) {
+              // Rust call on a longer chain of fields and method calls —
+              // `self.services.store.put()`, `self.store().put()`,
+              // `vis.map.get()`, split over lines by rustfmt or not (#2836).
+              // Keep the chain, calls written `name()`: the bare method name
+              // this used to emit said nothing of which value the call is
+              // made on. The resolver reads the receiver where the call is
+              // written. Parenthesized receivers, `?`, `.await` and a path's
+              // call (`Foo::new().a().b()`) keep the bare name. Mirrored in
+              // the kernel's extract_call (rustlang.rs).
+              calleeName = `${rustChain}.${methodName}`;
+            } else if (
+              this.language === 'go' &&
+              receiver &&
+              receiver.type === 'call_expression' &&
+              getChildByField(receiver, 'function')?.type === 'identifier' &&
+              GO_TYPED_BUILTINS.has(getNodeText(getChildByField(receiver, 'function')!, this.source))
+            ) {
+              // Go call on what a builtin hands back — `new(Route).Host("x")`,
+              // `make(Set).Add(k)`, `append(list, x).Len()`. These are no
+              // package factories: the `new().Host` the factory branch below
+              // encoded dropped the type, and the method went to whichever
+              // `Host` sat nearest (#3237). `new` and `make` keep the named type
+              // they write (`new(Route).Host`, `make(pkg.Set).Add`); any other
+              // builtin call keeps the bare name, whose receiver the resolver
+              // reads where the call is written, as it reads `(&Route{}).Host()`.
+              // Mirrored in the kernel's extract_call (go.rs).
+              const builtin = getNodeText(getChildByField(receiver, 'function')!, this.source);
+              const written = builtin === 'append' ? null : goBuiltinNamedType(receiver, this.source);
+              calleeName = written ? `${builtin}(${written}).${methodName}` : methodName;
             } else if (
               (this.language === 'cpp' ||
                 this.language === 'c' ||
@@ -4939,7 +6880,12 @@ export class TreeSitterExtractor {
                 // call_expression's first named child (a navigation_expression
                 // `Foo.getInstance`, or a bare identifier for a free/constructor call).
                 const innerNav = receiver.namedChild(0);
-                innerCallee = innerNav ? getNodeText(innerNav, this.source).replace(/\s+/g, '') : '';
+                // Swift: without a `try`/`await`/prefix operator on its left
+                // edge (`try! Foo.make().bar().baz()`).
+                const innerText = !innerNav ? ''
+                  : this.language === 'swift' ? swiftUnwrappedText(innerNav, this.source)
+                  : getNodeText(innerNav, this.source);
+                innerCallee = innerText.replace(/\s+/g, '');
                 // Only re-encode a CLASS / companion-factory / constructor chain,
                 // whose receiver chain starts with a capitalized type
                 // (`Foo.getInstance().bar()`, `Foo().bar()`). An instance chain
@@ -4949,10 +6895,16 @@ export class TreeSitterExtractor {
                 // fluent codebases. Leave those to the bare-name path.
                 reencode = /^[A-Z]/.test(innerCallee);
               } else {
-                const innerFn = getChildByField(receiver, 'function');
+                let innerFn = getChildByField(receiver, 'function');
+                // Rust: the inner call's turbofish is no part of its name either
+                // (`Foo::create::<T>().run()`, `Vec::<u8>::new().len()`).
+                if (this.language === 'rust' && innerFn?.type === 'generic_function') {
+                  innerFn = getChildByField(innerFn, 'function') ?? innerFn;
+                }
                 innerCallee = innerFn
                   ? getNodeText(innerFn, this.source).replace(/->/g, '.').replace(/\s+/g, '')
                   : '';
+                if (this.language === 'rust') innerCallee = stripRustTurbofish(innerCallee);
                 // Rust: only re-encode an associated-function chain
                 // (`Foo::new().bar()`), whose inner callee is a path/`scoped_identifier`.
                 // Go: only a bare package-level factory chain (`New().Method()`),
@@ -4974,7 +6926,7 @@ export class TreeSitterExtractor {
               this.language === 'swift' &&
               receiver &&
               receiver.type === 'navigation_expression' &&
-              SWIFT_TYPE_PATH_RECEIVER.test(getNodeText(receiver, this.source).replace(/\s+/g, ''))
+              SWIFT_TYPE_PATH_RECEIVER.test(swiftUnwrappedText(receiver, this.source).replace(/\s+/g, ''))
             ) {
               // Swift call through a type path — `API.PackageController.GetRoute.query(on:)`,
               // on one line or split before the `.query`. Keep the path: the
@@ -4982,9 +6934,19 @@ export class TreeSitterExtractor {
               // type's `query` came first (every route in a Vapor app has one).
               // The resolver finds the member on the type the path names, or
               // leaves the call unresolved. An instance chain (`self.store.load()`,
-              // `viewModel.state.reset()`) is not a type path and stays bare.
-              // Mirrored in the kernel's extract_call (swift.rs).
-              calleeName = `${getNodeText(receiver, this.source).replace(/\s+/g, '')}.${methodName}`;
+              // `viewModel.state.reset()`) is not a type path and stays bare. A
+              // prefix operator on the path's head is not part of it
+              // (`!Settings.Defaults.isOn()`). Mirrored in the kernel's
+              // extract_call (swift.rs).
+              calleeName = `${swiftUnwrappedText(receiver, this.source).replace(/\s+/g, '')}.${methodName}`;
+            } else if (this.language === 'cfscript' && receiver && (constructed = cfmlConstructedComponent(receiver, this.source))) {
+              // CFML call on the component the receiver constructs —
+              // `createObject("component", "a.b.Batch").init()`, `new
+              // a.b.Batch().init()` (#2652). Encode `<component>().<method>`:
+              // the resolver finds the component as `new`/`extends` do and the
+              // method on it, or nothing. The bare `init` this used to emit
+              // matched whichever component's `init` came first.
+              calleeName = `${constructed}().${methodName}`;
             } else if (
               this.language === 'cfscript' &&
               receiver &&
@@ -5026,6 +6988,18 @@ export class TreeSitterExtractor {
               const fieldName = getNodeText(getChildByField(receiver, 'property')!, this.source);
               calleeName = `this.${fieldName}.${methodName}`;
             } else if (
+              TS_JS_CHAIN_LANGUAGES.has(this.language) &&
+              receiver &&
+              (thisSubscript = tsThisSubscriptReceiver(receiver, this.source)) !== null
+            ) {
+              // An element of a field of the enclosing class —
+              // `this.listeners[type].push()`, `this.items[0].save()` — kept
+              // as `this.<field>[].<method>`: the resolver reads the element
+              // type off the field's declaration (`Item[]`, `Record<K, V>`)
+              // or leaves it unresolved. `this['svc'].start()` is the field
+              // itself. Mirrored in the kernel's extract_call.
+              calleeName = `${thisSubscript}.${methodName}`;
+            } else if (
               (this.language === 'typescript' ||
                 this.language === 'javascript' ||
                 this.language === 'tsx' ||
@@ -5047,7 +7021,8 @@ export class TreeSitterExtractor {
               // static receiver at all — emit nothing: a silent miss, never a
               // wrong edge. The inner call is visited on its own either way.
               // Mirrored in the kernel (tsjs/extractors.rs, python.rs).
-              const innerFn = getChildByField(receiver, 'function');
+              let innerFn = getChildByField(receiver, 'function');
+              if (innerFn && (this.language === 'typescript' || this.language === 'tsx')) innerFn = peelTsPrefixedCallee(innerFn);
               const innerCallee = innerFn ? getNodeText(innerFn, this.source).replace(/\s+/g, '') : '';
               if (!/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(innerCallee)) return;
               calleeName = `${innerCallee}().${methodName}`;
@@ -5067,6 +7042,21 @@ export class TreeSitterExtractor {
               // inference (see matchGoFieldChainCall) or stay unresolved.
               calleeName = `${getNodeText(receiver, this.source).replace(/\s+/g, '')}.${methodName}`;
             } else if (
+              this.language === 'kotlin' &&
+              receiver &&
+              receiver.type === 'navigation_expression' &&
+              KOTLIN_RECEIVER_CHAIN.test(getNodeText(receiver, this.source).replace(/\s+/g, '').replace(/\?\./g, '.'))
+            ) {
+              // Kotlin call through a receiver chain — `engine.pump.drain()`,
+              // `this.engine.drain()`, `a?.b?.c()`. Keep the chain: the
+              // resolver types it segment by segment through the properties'
+              // declared types and resolves the method on that type, leaves a
+              // library type unresolved, and resolves an untyped chain as the
+              // bare method name this used to emit. Mirrored in the kernel's
+              // extract_call (kotlin.rs).
+              const chain = getNodeText(receiver, this.source).replace(/\s+/g, '').replace(/\?\./g, '.');
+              calleeName = `${chain}.${methodName}`;
+            } else if (
               TS_JS_CHAIN_LANGUAGES.has(this.language) &&
               receiver &&
               TS_JS_CHAIN_RECEIVER_TYPES.has(receiver.type) &&
@@ -5078,6 +7068,24 @@ export class TreeSitterExtractor {
               const chain = getNodeText(func, this.source).replace(/\s+/g, '').replace(/\?\./g, '.');
               if (!/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*){2,}$/.test(chain)) return;
               calleeName = chain;
+            } else if (TS_JS_CHAIN_LANGUAGES.has(this.language) && receiver?.type === 'new_expression') {
+              // Constructor receiver — `new Runner().run()`, `new RegExp(p).exec(s)`.
+              // The class is written at the call, so keep it: `new Runner().run`
+              // tells the resolver the receiver is an INSTANCE of `Runner`, and
+              // the method resolves on that class (or a supertype) or nowhere —
+              // a built-in or external class has no project method to bind to.
+              // The bare method name this used to emit exact-matched any
+              // same-named project method (`new RegExp(p).exec()` onto a
+              // database wrapper's `exec`). A constructor that is not a plain
+              // name or member chain (`new (f())().m()`) emits nothing.
+              // Mirrored in the kernel's extract_call (tsjs/extractors.rs).
+              const ctor = getChildByField(receiver, 'constructor');
+              const ctorName = ctor ? getNodeText(ctor, this.source).replace(/\s+/g, '') : '';
+              if (!/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(ctorName)) return;
+              // `new this.constructor().copy(this)`, a static `new this().init()`:
+              // an instance of the enclosing class, which no name is written for,
+              // keeps the bare method name, as a call on `this` does.
+              calleeName = ctorName === 'this' || ctorName === 'this.constructor' ? methodName : `new ${ctorName}().${methodName}`;
             } else if (
               TS_JS_CHAIN_LANGUAGES.has(this.language) &&
               receiver &&
@@ -5085,19 +7093,35 @@ export class TreeSitterExtractor {
             ) {
               // Any other TS/JS receiver is an expression with no static
               // type here — `(a ?? b).map()`, `f().list.map()`,
-              // `arr[0].run()`, `(() => {}).call()`. The bare method name this
+              // `arr[0].run()`, `this.a.b[k].run()`, `(() => {}).call()`. The bare method name this
               // used to emit exact-matched whichever project method shared the
               // name (`(await list()).map()` onto an adapter class's `map`).
               // Emit nothing: a silent miss, never a wrong edge. Mirrored in
               // the kernel's extract_call (tsjs/extractors.rs).
               return;
+            } else if (this.language === 'python' && receiver) {
+              // Any receiver shape the branches above do not claim — attribute
+              // chain (`self.data.append`) and subscript (`d[k].append`). The
+              // call-chain shape (`rows.setdefault(k, []).append(x)`) is taken
+              // by the `<inner>().<method>` branch above (#1748), which runs
+              // first. These previously fell through to a bare methodName. A
+              // bare name matching a common
+              // list/dict/str method (`append`, `get`, `update`, ...) can exact-match
+              // an unrelated top-level project function sharing that name, fabricating
+              // a call edge (#66, same class as #1230/#1276). Keep the receiver's
+              // source text as a qualifier so the ref can only resolve through
+              // import/module-member resolution, never the bare-name fallback; an
+              // unresolvable qualifier is a silent miss, never a wrong edge.
+              const receiverText = getNodeText(receiver, this.source).replace(/\s+/g, ' ').trim();
+              calleeName = receiverText ? `${receiverText}.${methodName}` : methodName;
             } else {
               calleeName = methodName;
             }
           }
         } else if (func.type === 'scoped_identifier' || func.type === 'scoped_call_expression') {
-          // Scoped call: Module::function()
-          calleeName = getNodeText(func, this.source);
+          // Scoped call: Module::function(); a Rust path's turbofish is no
+          // part of the name (`Vec::<u8>::with_capacity` → `Vec::with_capacity`).
+          calleeName = this.language === 'rust' ? stripRustTurbofish(getNodeText(func, this.source)) : getNodeText(func, this.source);
         } else if (this.language === 'csharp' && func.type === 'member_access_expression') {
           // C# member call `recv.Method(...)`. When the receiver is itself a call
           // — a chained factory `Foo.Create(args).Bar()` — encode `inner().Bar`
@@ -5114,11 +7138,27 @@ export class TreeSitterExtractor {
           } else {
             calleeName = getNodeText(func, this.source);
           }
+        } else if (TS_JS_CHAIN_LANGUAGES.has(this.language)) {
+          // A callee that names nothing — a call, a function, a subscript —
+          // is no reference: a silent miss, never a name no symbol has. A
+          // curried call's inner call is visited on its own. Mirrored in the
+          // kernel's extract_call (tsjs/extractors.rs callee_name_of).
+          const named = tsJsCalleeName(func, this.source);
+          if (named === null) return;
+          calleeName = named.name;
+          refStart = named.at.startPosition;
         } else {
           calleeName = getNodeText(func, this.source);
         }
       }
     }
+
+    // C# null-conditional and null-forgiving receivers — `_maybe?.Send()`,
+    // `_maybe!.Send()`, `a?.B()?.Send()` — call the member a plain `.` does.
+    // The raw text kept the `?`/`!`, which no receiver rule reads, so every
+    // such call went unlinked (#2906). Spell the chain with plain dots.
+    // Mirrored in the kernel's extract_call (csharp.rs).
+    if (calleeName && this.language === 'csharp') calleeName = calleeName.replace(/[?!]\./g, '.');
 
     // Parenthesized type conversions — Go `(*T)(x)` / `(T)(x)` (and a
     // parenthesized callee generally) parse as a call whose "function" is a
@@ -5173,8 +7213,8 @@ export class TreeSitterExtractor {
         fromNodeId: callerId,
         referenceName: calleeName,
         referenceKind: 'calls',
-        line: node.startPosition.row + 1,
-        column: node.startPosition.column,
+        line: refStart.row + 1,
+        column: refStart.column,
       });
     }
   }
@@ -5335,8 +7375,7 @@ export class TreeSitterExtractor {
     }
     let instantiates = false;
     const arities: number[] = [];
-    for (let i = 0; i < node.namedChildCount; i++) {
-      const child = node.namedChild(i);
+    for (const child of namedChildrenOf(node)) {
       if (!child) continue;
       if (child.type === 'storage_class_specifier' && getNodeText(child, this.source) === 'extern') return none;
       if (child.type === 'identifier' || child.type === 'array_declarator') {
@@ -5396,7 +7435,7 @@ export class TreeSitterExtractor {
    * where types are Capitalized by convention, and skipped when the access is a
    * call's callee (the call extractor already links the method).
    */
-  private extractStaticMemberRef(node: SyntaxNode): void {
+  private extractStaticMemberRef(node: SyntaxNode, knownParent?: SyntaxNode): void {
     if (!STATIC_MEMBER_LANGS.has(this.language)) return;
     if (this.nodeStack.length === 0) return;
     const ownerId = this.nodeStack[this.nodeStack.length - 1];
@@ -5408,10 +7447,57 @@ export class TreeSitterExtractor {
     if (this.language === 'dart') {
       if (node.type !== 'selector') return;
       if (node.namedChildren.some((c: SyntaxNode) => c.type === 'argument_part')) return;
-      const prev = node.previousNamedSibling;
+      // So is `Map` in `List<Map<K, V>>.from(m)` when the grammar split the
+      // call into comparisons: the body walker references the call's types.
+      if (knownParent?.type === 'relational_expression' && dartMisparsedCtorIn(knownParent, node)) return;
+      const prev = dartReceiverOf(node);
       if (prev?.type === 'identifier' && /^[A-Z][A-Za-z0-9_]*$/.test(prev.text)) {
+        // `Map` in `x.read<Map<K, V>>(y)` parsed as comparisons is a type
+        // argument, which the body walker references as a type.
+        const before = knownParent?.type === 'relational_expression' ? prev.previousNamedSibling : null;
+        if (before?.type === 'relational_operator' && dartMisparsedGenericCall(before)) return;
         this.pushStaticMemberRef(prev.text, ownerId, prev);
+        return;
       }
+      // The type a `<…>` follows is referenced as a type, `_Box` and `$Box`
+      // in `_Box<T>.named(…)` too, and `Box` after an import prefix in
+      // `p.Box<T>.named(…)`.
+      const type = dartTypeArgumentsType(node);
+      if (type && isDartTypeName(type)) this.pushStaticMemberRef(type.text, ownerId, type);
+      return;
+    }
+
+    // Rust writes an enum variant as a path: read (`Mode::A`, `mode::Mode::B`,
+    // `xs.map(Mode::C)`), matched (`Mode::C(x) =>`, `Mode::D { .. } =>`), or
+    // `Self::A` in an impl (#2328). The receiver — the segment before the
+    // member — is referenced where it is written, so a `mode::` / `other::`
+    // prefix scopes it as it scopes a type annotation, and the resolver keeps it
+    // only on an enum that declares the member (an associated const read the
+    // same way, `Limits::MAX`, links nothing). A lowercase receiver is a module
+    // and a lowercase member a function (`util::take`, `Foo::new`); a call's
+    // callee (`Mode::C(1)`) and a struct literal's name are already linked to
+    // their member; the prefix of a longer path and a `use` tree name no member.
+    // Mirrored by the native kernel's `extract_static_member_ref` — change both.
+    if (this.language === 'rust') {
+      if (node.type !== 'scoped_identifier' && node.type !== 'scoped_type_identifier') return;
+      // Looked up only at a body's root (a `const X: M = M::A;` value).
+      const parent = knownParent ?? node.parent;
+      if (!parent) return;
+      if (node.type === 'scoped_type_identifier' ? parent.type !== 'struct_pattern'
+        : RUST_NON_MEMBER_PATH_PARENTS.has(parent.type)) return;
+      if (parent.type === 'call_expression' && getChildByField(parent, 'function')?.startIndex === node.startIndex) return;
+      const member = getChildByField(node, 'name');
+      let recv = getChildByField(node, 'path');
+      if (recv?.type === 'scoped_identifier') recv = getChildByField(recv, 'name');
+      if (!member || recv?.type !== 'identifier' || !/^[A-Z]/.test(getNodeText(member, this.source))) return;
+      let text = getNodeText(recv, this.source);
+      if (text === 'Self') text = this.extractor!.getReceiverType?.(node, this.source) ?? '';
+      if (/^[A-Z][A-Za-z0-9_]*$/.test(text)) this.pushStaticMemberRef(text, ownerId, recv);
+      return;
+    }
+
+    if (this.language === 'vbnet') {
+      this.extractVbMemberRead(node, knownParent, ownerId);
       return;
     }
 
@@ -5430,12 +7516,15 @@ export class TreeSitterExtractor {
     // The receiver must be a SIMPLE capitalized identifier — `Type.X`, not the
     // nested `a.B.c` (whose own head member-access is visited separately) nor a
     // lowercase `obj.field` / `pkg.func`.
-    const recv =
+    const rawRecv =
       getChildByField(node, 'object') ??
       getChildByField(node, 'expression') ??
       getChildByField(node, 'scope') ??
       node.namedChild(0);
-    if (!recv) return;
+    if (!rawRecv) return;
+    // Swift binds a prefix operator to the head: `!Config.shared.isOn` is
+    // `(!Config).shared.isOn`. Mirrored in the kernel (swift.rs).
+    const recv = this.language === 'swift' ? peelSwiftCallWrappers(rawRecv, this.source) : rawRecv;
     const t = recv.type;
     if (
       t === 'identifier' || t === 'type_identifier' || t === 'simple_identifier' ||
@@ -5457,13 +7546,137 @@ export class TreeSitterExtractor {
   }
 
   /**
+   * VB.NET: a value read or write through a receiver — `AppSession.SessionId`,
+   * `AppSession.CurrentUser = "demo"`, `x.Normal = 3`, `Me._h.Title`, `.Value`
+   * in a `With` block, `.Switch` in `New BoolParam With {.Switch = "--x"}` —
+   * is a use of the member, and through a type name of the type (#2305). One
+   * `references` ref carries the member with its receiver as a path:
+   * `x.Normal`, `Me._h.Title`, or `{T}.Switch` for a value whose type the code
+   * writes (a cast's, a `New`'s). The resolver decides what the receiver is —
+   * a project type, or a value of the type it is declared as — which only it
+   * can tell in case-insensitive VB.NET (see vbnet-receivers'
+   * matchVbMemberRead). A call through the access is the call extractor's.
+   */
+  private extractVbMemberRead(node: SyntaxNode, knownParent: SyntaxNode | undefined, ownerId: string): void {
+    let receiver: string | null;
+    let member: SyntaxNode | null;
+    if (node.type === 'member_access_expression') {
+      member = getChildByField(node, 'member');
+      const object = getChildByField(node, 'object');
+      receiver = object && !this.isVbSplitNew(object) ? this.vbReceiverPath(object) : null;
+    } else if (node.type === 'with_member_access_expression') {
+      member = node.namedChild(0);
+      const target = this.vbWithTarget(node);
+      receiver = target ? this.vbReceiverPath(target) : null;
+    } else if (node.type === 'member_initializer') {
+      member = getChildByField(node, 'name');
+      const creation = (knownParent ?? node.parent)?.parent;
+      receiver = creation?.type === 'object_creation_expression' ? this.vbReceiverPath(creation) : null;
+    } else return;
+    if (!receiver || member?.type !== 'identifier' || VB_NON_TYPE_RECEIVERS.test(receiver.split('.')[0]!)) return;
+    // `x.Method()`: the access is the callee of a call, which the call extractor links.
+    const parent = node.type === 'member_initializer' ? null : knownParent ?? node.parent;
+    if (parent && this.extractor!.callTypes.includes(parent.type)) {
+      const callee = getChildByField(parent, 'function') ?? getChildByField(parent, 'method') ?? parent.namedChild(0);
+      if (callee && callee.startIndex === node.startIndex) return;
+    }
+    this.unresolvedReferences.push({
+      fromNodeId: ownerId,
+      referenceName: `${receiver}.${getNodeText(member, this.source)}`,
+      referenceKind: 'references',
+      line: node.startPosition.row + 1,
+      column: node.startPosition.column,
+    });
+  }
+
+  /**
+   * A VB.NET receiver as the resolver reads it: a name, `Me` / `MyClass` /
+   * `MyBase`, a member of one (`Me._h`, `user.Settings`), a `With` block's
+   * `.Inner`, or `{T}` for a value whose type the code writes there
+   * (`DirectCast(o, T)`, `New T(…)`). Null for anything else — an index, a
+   * call's result, a built-in type — which no declaration here types.
+   */
+  private vbReceiverPath(node: SyntaxNode, depth = 0): string | null {
+    if (depth > 6) return null;
+    switch (node.type) {
+      case 'identifier':
+        return getNodeText(node, this.source);
+      case 'me_expression':
+        return 'Me';
+      case 'myclass_expression':
+        return 'MyClass';
+      case 'mybase_expression':
+        return 'MyBase';
+      case 'parenthesized_expression': {
+        const inner = node.namedChild(0);
+        return inner ? this.vbReceiverPath(inner, depth + 1) : null;
+      }
+      case 'member_access_expression':
+      case 'with_member_access_expression': {
+        const through = node.type === 'member_access_expression';
+        const member = through ? getChildByField(node, 'member') : node.namedChild(0);
+        if (member?.type !== 'identifier') return null;
+        const object = through ? getChildByField(node, 'object') : this.vbWithTarget(node);
+        if (through && object && this.isVbSplitNew(object)) return null;
+        const head = object ? this.vbReceiverPath(object, depth + 1) : null;
+        return head ? `${head}.${getNodeText(member, this.source)}` : null;
+      }
+      case 'cast_expression':
+      case 'object_creation_expression': {
+        let type = getChildByField(node, 'type');
+        // `New T()` parses as an array type whose rank is the constructor's empty parentheses.
+        if (node.type === 'object_creation_expression' && type?.type === 'array_type') {
+          const rank = type.namedChildren.find((c: SyntaxNode) => c.type === 'array_rank_specifier');
+          type = rank && /^\(\s*\)$/.test(getNodeText(rank, this.source)) ? getChildByField(type, 'element_type') : null;
+        }
+        if (!type || type.type === 'predefined_type' || type.type === 'array_type') return null;
+        const written = getNodeText(type, this.source).replace(/\s+/g, ' ');
+        // .NET's own types (`System.Drawing.Point`) are never the project's.
+        return /^(?:System|Microsoft|My)\./i.test(written) ? null : `{${written}}`;
+      }
+      default:
+        return null;
+    }
+  }
+
+  /**
+   * Whether `node`, a member access's object, is `New System` of `New
+   * System.Drawing.Size(…)` or `New Ns` of `New Ns.Holder`: the grammar reads
+   * a qualified type after `New` as members read through a `New` of its first
+   * name. A value's `New` has its parentheses (`New Holder().Normal`).
+   */
+  private isVbSplitNew(node: SyntaxNode): boolean {
+    return node.type === 'object_creation_expression' && !getChildByField(node, 'arguments') &&
+      !getChildByField(node, 'initializer') && getChildByField(node, 'type')?.type !== 'array_type';
+  }
+
+  /**
+   * What a VB.NET `.Member` is read through: the expression of the `With`
+   * block it is in (a nested block's own `With .Inner` is read through the
+   * block around it), or the object an initializer sets up (`New T With {.X =
+   * 1}`). Null in an anonymous type's `New With {.X = 1}`, which declares X.
+   */
+  private vbWithTarget(node: SyntaxNode): SyntaxNode | null {
+    let child = node;
+    for (let p = node.parent; p; child = p, p = p.parent) {
+      if (p.type === 'with_statement') {
+        const expression = getChildByField(p, 'expression');
+        if (expression && expression.startIndex === child.startIndex && expression.endIndex === child.endIndex) continue;
+        return expression;
+      }
+      if (p.type === 'object_initializer') return p.parent?.type === 'object_creation_expression' ? p.parent : null;
+      if (p.type === 'anonymous_object_creation_expression') return null;
+    }
+    return null;
+  }
+
+  /**
    * Find a `class_body` child of an `object_creation_expression` — the
    * marker for an anonymous class (`new T() { ... }`). Returns the body
    * node so the caller can walk it as the anon class's members.
    */
   private findAnonymousClassBody(node: SyntaxNode): SyntaxNode | null {
-    for (let i = 0; i < node.namedChildCount; i++) {
-      const child = node.namedChild(i);
+    for (const child of namedChildrenOf(node)) {
       // Java: `class_body`. C# uses the same node kind.
       if (child && (child.type === 'class_body' || child.type === 'declaration_list')) {
         return child;
@@ -5497,6 +7710,9 @@ export class TreeSitterExtractor {
     let typeName = typeNode ? getNodeText(typeNode, this.source) : 'Object';
     const ltIdx = typeName.indexOf('<');
     if (ltIdx > 0) typeName = typeName.slice(0, ltIdx);
+    // The supertype as written, `Api.Listener` for `new Api.Listener() {…}`:
+    // the last segment alone is a nested type nothing can find.
+    const writtenType = typeName.trim() || 'Object';
     const lastDot = Math.max(typeName.lastIndexOf('.'), typeName.lastIndexOf('::'));
     if (lastDot >= 0) typeName = typeName.slice(lastDot + 1).replace(/^[:.]/, '');
     typeName = typeName.trim() || 'Object';
@@ -5512,7 +7728,7 @@ export class TreeSitterExtractor {
     // bridge T's methods to the override names found in the anon body.
     this.unresolvedReferences.push({
       fromNodeId: classNode.id,
-      referenceName: typeName,
+      referenceName: writtenType,
       referenceKind: 'extends',
       line: typeNode?.startPosition.row ?? node.startPosition.row,
       column: typeNode?.startPosition.column ?? node.startPosition.column,
@@ -5521,11 +7737,76 @@ export class TreeSitterExtractor {
     // Walk the body's children so method_declaration nodes inside become
     // method nodes scoped to the anon class.
     this.nodeStack.push(classNode.id);
-    for (let i = 0; i < body.namedChildCount; i++) {
-      const child = body.namedChild(i);
+    for (const child of body.namedChildren) {
       if (child) this.visitNode(child);
     }
     this.nodeStack.pop();
+  }
+
+  /**
+   * A Kotlin object expression, `object : Api.Listener { … }` or `object :
+   * Base(x), Runnable { … }`: an anonymous class, as Java's `new T() { … }`
+   * is. The class, `<Listener$anon@line>`, extends each supertype as written
+   * (the dotted path, type arguments left out), the code around it
+   * instantiates the first, and its body's declarations are its members — an
+   * override inside is then reached through the interface it implements,
+   * instead of standing as a local function of the code around it. The
+   * header (a constructor's arguments, a `by` delegate) runs in the
+   * enclosing scope: `walkHeader` walks it there. False, with nothing done,
+   * for an object expression without a body.
+   */
+  private extractKotlinObjectLiteral(node: SyntaxNode, walkHeader: (header: SyntaxNode) => void): boolean {
+    const body = node.namedChildren.find((c: SyntaxNode) => c.type === 'class_body');
+    if (!body) return false;
+    const specs = node.namedChildren.filter((c: SyntaxNode) => c.type === 'delegation_specifier');
+    const supertypes: Array<{ name: string; at: SyntaxNode; built: boolean }> = [];
+    for (const spec of specs) {
+      const holder = spec.namedChildren.find((c: SyntaxNode) => c.type === 'constructor_invocation' || c.type === 'explicit_delegation');
+      const userType = (holder ?? spec).namedChildren.find((c: SyntaxNode) => c.type === 'user_type');
+      const ids = userType?.namedChildren.filter((c: SyntaxNode) => c.type === 'type_identifier') ?? [];
+      if (ids.length > 0) {
+        supertypes.push({
+          name: ids.map((c: SyntaxNode) => getNodeText(c, this.source)).join('.'),
+          at: ids[0]!,
+          built: holder?.type === 'constructor_invocation',
+        });
+      }
+    }
+    for (const spec of specs) walkHeader(spec);
+    // The class it builds (`object : Base(), Runnable`), else its first
+    // supertype, names the object and is what the code around instantiates —
+    // as written (`mockwebserver3.Dispatcher`, `Detector.Listener`), which
+    // its last name alone would leave to a namesake.
+    const primary = supertypes.find((s) => s.built) ?? supertypes[0];
+    const shortName = primary ? primary.name.slice(primary.name.lastIndexOf('.') + 1) : 'Object';
+    const ownerId = this.nodeStack[this.nodeStack.length - 1];
+    if (primary && ownerId) {
+      this.unresolvedReferences.push({
+        fromNodeId: ownerId,
+        referenceName: primary.name,
+        referenceKind: 'instantiates',
+        line: primary.at.startPosition.row + 1,
+        column: primary.at.startPosition.column,
+      });
+    }
+    const classNode = this.createNode('class', `<${shortName}$anon@${node.startPosition.row + 1}>`, node, {});
+    if (!classNode) {
+      for (const child of body.namedChildren) walkHeader(child);
+      return true;
+    }
+    for (const supertype of supertypes) {
+      this.unresolvedReferences.push({
+        fromNodeId: classNode.id,
+        referenceName: supertype.name,
+        referenceKind: 'extends',
+        line: supertype.at.startPosition.row + 1,
+        column: supertype.at.startPosition.column,
+      });
+    }
+    this.nodeStack.push(classNode.id);
+    for (const child of body.namedChildren) this.visitNode(child);
+    this.nodeStack.pop();
+    return true;
   }
 
   /**
@@ -5553,7 +7834,7 @@ export class TreeSitterExtractor {
         const attribute = sibling.namedChild(0);
         const name = attribute?.namedChild(0)?.text.replace(/\s/g, '');
         if (name === 'tauri::command') {
-          const decorated = this.nodes.find(n => n.id === decoratedId);
+          const decorated = this.nodesById.get(decoratedId);
           if (decorated) decorated.decorators = ['tauri::command'];
           break;
         }
@@ -5598,8 +7879,7 @@ export class TreeSitterExtractor {
       // Find the leading identifier: skip the `@` punct, unwrap
       // a call_expression if the decorator is invoked with args.
       let target: SyntaxNode | null = null;
-      for (let i = 0; i < n.namedChildCount; i++) {
-        const child = n.namedChild(i);
+      for (const child of namedChildrenOf(n)) {
         if (!child) continue;
         if (child.type === 'call_expression') {
           const fn = getChildByField(child, 'function') ?? child.namedChild(0);
@@ -5658,8 +7938,22 @@ export class TreeSitterExtractor {
     //    (e.g. `@A class Foo {} @B class Bar {}` would otherwise
     //    attribute @A to Bar).
     //
-    for (let sibling = declNode.previousNamedSibling; sibling; sibling = sibling.previousNamedSibling) {
-      if (sibling.type !== 'decorator' && sibling.type !== 'annotation' && sibling.type !== 'marker_annotation') break;
+    //    The walk starts from the declaration itself. Finding its place
+    //    first, by counting the parent's children from the start, cost
+    //    each declaration as much as it has siblings before it: a file of
+    //    twenty thousand took minutes.
+    //
+    //    A grammar that wraps the declaration (Dart's `declaration`
+    //    around a member with no body) puts the annotations before the
+    //    wrapper, so the scan starts there. One that lets comments sit
+    //    between the annotations and the declaration (Dart) steps over them.
+    const anchor = this.extractor?.getDeclarationWrapper?.(declNode) ?? declNode;
+    const stepOver = this.extractor?.decoratorStepOverTypes;
+    for (let sibling = anchor.previousNamedSibling; sibling; sibling = sibling.previousNamedSibling) {
+      if (stepOver?.includes(sibling.type)) continue;
+      if (sibling.type !== 'decorator' && sibling.type !== 'annotation' && sibling.type !== 'marker_annotation') {
+        break; // non-decorator separator → stop consuming
+      }
       consider(sibling);
     }
   }
@@ -5715,8 +8009,7 @@ export class TreeSitterExtractor {
         parts = [];
       }
     };
-    for (let i = 0; i < tokenTree.childCount; i++) {
-      const t = tokenTree.child(i);
+    for (const t of tokenTree.children) {
       if (!t) continue;
       if (t.type === 'identifier') {
         if (parts.length === 0) {
@@ -5729,6 +8022,48 @@ export class TreeSitterExtractor {
       }
     }
     flush();
+  }
+
+  /**
+   * The calls and variant paths in the arguments of a Rust expression macro —
+   * `format!("{}", label())`, `assert_eq!(count(), 3)`, `vec![x; size()]`,
+   * `write!(f, "{}", self.code.as_str())`, `matches!(c, Code::A | Code::B)`
+   * (#3251) — read from its token tree as the call extractor names them
+   * (rustMacroArgRefs), and the functions those arguments pass as values
+   * (#3484), which join the file's other candidates, behind them, for the
+   * gate at its end (flushFnRefCandidates). A macro the file declares to
+   * take Rust code is read like the listed ones. Mirrored by the kernel's
+   * extract_rust_macro_refs.
+   */
+  private extractRustMacroCalls(node: SyntaxNode): void {
+    if (this.language !== 'rust') return;
+    const fromId = this.nodeStack[this.nodeStack.length - 1];
+    if (!fromId) return;
+    if (this.rustDeclaredMacros === null) {
+      this.rustDeclaredMacros = this.tree && this.source.includes('macro_rules!')
+        ? rustDeclaredExpressionMacros(this.tree.rootNode, this.source)
+        : new Set();
+    }
+    for (const r of rustMacroArgRefs(node, this.source, this.rustDeclaredMacros)) {
+      if (r.kind === 'function_ref') {
+        this.rustMacroFnRefCandidates.push({
+          name: r.name,
+          line: r.at.startPosition.row + 1,
+          column: r.at.startPosition.column,
+          mode: r.mode ?? 'args',
+          explicitRef: r.name.includes('::'),
+          fromNodeId: fromId,
+        });
+        continue;
+      }
+      this.unresolvedReferences.push({
+        fromNodeId: fromId,
+        referenceName: r.name,
+        referenceKind: r.kind,
+        line: r.at.startPosition.row + 1,
+        column: r.at.startPosition.column,
+      });
+    }
   }
 
   /**
@@ -5791,9 +8126,10 @@ export class TreeSitterExtractor {
 
   /**
    * The property a CommonJS export assignment binds a function to —
-   * `exports.NAME = <node>` or `module.exports.NAME = <node>` — or null for
-   * any other assignment. JS-family only; the node must be the assignment's
-   * whole right-hand side.
+   * `exports.NAME = <node>` or `module.exports.NAME = <node>`, or the same
+   * with the name in quotes, `exports["NAME"] = <node>` — or null for any
+   * other assignment. JS-family only; the node must be the assignment's whole
+   * right-hand side.
    */
   private commonJsExportName(assignment: SyntaxNode, value: SyntaxNode): string | null {
     if (
@@ -5807,12 +8143,14 @@ export class TreeSitterExtractor {
     const right = getChildByField(assignment, 'right');
     if (!right || right.startIndex !== value.startIndex || right.endIndex !== value.endIndex) return null;
     const left = getChildByField(assignment, 'left');
-    if (!left || left.type !== 'member_expression') return null;
+    if (!left || (left.type !== 'member_expression' && left.type !== 'subscript_expression')) return null;
     const object = getChildByField(left, 'object');
-    const property = getChildByField(left, 'property');
-    if (!object || !property || property.type !== 'property_identifier') return null;
+    if (!object) return null;
     const objectText = getNodeText(object, this.source);
     if (objectText !== 'exports' && objectText !== 'module.exports') return null;
+    if (left.type === 'subscript_expression') return quotedIdentifier(getChildByField(left, 'index'), this.source);
+    const property = getChildByField(left, 'property');
+    if (!property || property.type !== 'property_identifier') return null;
     return getNodeText(property, this.source);
   }
 
@@ -5914,7 +8252,9 @@ export class TreeSitterExtractor {
   private visitFunctionBody(body: SyntaxNode, _functionId: string): void {
     if (!this.extractor) return;
 
-    const visitForCallsAndStructure = (node: SyntaxNode): void => {
+    // `parent` is handed down by the walk (absent at the body's root): reading
+    // `node.parent` walks down from the tree's root on every call.
+    const visitForCallsAndStructure = (node: SyntaxNode, parent?: SyntaxNode): void => {
       const nodeType = node.type;
 
       // A function-like macro defined inside a body is still a macro (#1838).
@@ -5927,9 +8267,30 @@ export class TreeSitterExtractor {
       // not in visitNode, so the capture hook must fire in both walkers.
       this.maybeCaptureFnRefs(node, nodeType);
 
+      // A named object literal in a body — an IIFE's `const App = {…}`, a
+      // handler map in a function — owns its function members as one at
+      // module scope does, and so does `window.App = {…}` written in here
+      // (#2300). Each handles its whole subtree.
+      if (nodeType === 'variable_declarator' && this.extractLocalObjectOwner(node)) return;
+      if (nodeType === 'assignment_expression' && this.extractAssignedObjectOwner(node, false)) return;
+
       // Rocket route-registration macros (`routes![…]` / `catchers![…]`): the
-      // handler paths live in a raw token tree the call walker can't see.
-      if (nodeType === 'macro_invocation') this.extractRustRouteMacro(node);
+      // handler paths live in a raw token tree the call walker can't see. So
+      // do the calls in an expression macro's arguments (`format!`, #3251).
+      if (nodeType === 'macro_invocation') {
+        this.extractRustRouteMacro(node);
+        this.extractRustMacroCalls(node);
+      }
+
+      // A CFML `include "x.cfm";` in a function body includes the template
+      // there, as it does at component scope (#2651).
+      if (nodeType === 'include_statement' && this.language === 'cfscript') this.extractImport(node);
+      // So does a PHP `require`/`include` (#3296): the function depends on
+      // the file, as a call it makes is its own. (A namespace `use` can't
+      // sit in a body.)
+      if (this.language === 'php' && nodeType !== 'namespace_use_declaration' && this.extractor!.importTypes.includes(nodeType)) {
+        this.extractImport(node);
+      }
 
       if (this.extractor!.callTypes.includes(nodeType)) {
         this.extractCall(node);
@@ -6007,8 +8368,7 @@ export class TreeSitterExtractor {
       // the call that consumes it.
       if (this.language === 'cpp' && this.nodeStack.length > 0) {
         if (nodeType === 'declaration') {
-          for (let i = 0; i < node.namedChildCount; i++) {
-            const child = node.namedChild(i);
+          for (const child of node.namedChildren) {
             if (child?.type !== 'init_declarator') continue;
             const decl = getChildByField(child, 'declarator');
             if (decl?.type !== 'identifier') continue;
@@ -6029,7 +8389,68 @@ export class TreeSitterExtractor {
       }
 
       // Static-member / value-read: `Enum.value`, `Type.CONST`, `Foo::BAR`.
-      this.extractStaticMemberRef(node);
+      this.extractStaticMemberRef(node, parent);
+
+      // A member read that may run code — Dart's `x.area` calls the getter
+      // `area` (#2338). The resolver links it to a getter, as a call, or to
+      // nothing: a plain field read stays a reference that names no symbol.
+      const read = this.extractor!.extractMemberRead?.(node, parent);
+      if (read) {
+        const readerId = this.nodeStack[this.nodeStack.length - 1];
+        if (readerId) {
+          this.unresolvedReferences.push({
+            fromNodeId: readerId,
+            referenceName: read.name,
+            referenceKind: 'references',
+            line: read.node.startPosition.row + 1,
+            column: read.node.startPosition.column,
+          });
+        }
+      }
+
+      // A type a Dart body names — a local's declared type, a generic argument
+      // (`Future<Report?>.value(null)`, `context.read<Report>()`, and
+      // `ref.read<Report>(p)` when the grammar read that call as comparisons),
+      // a cast, a type test — is the function's dependency, as a TS local's
+      // annotation is just below (#2327).
+      if (this.language === 'dart') {
+        const typeNode = nodeType === 'type_identifier' ? node
+          : nodeType === 'relational_operator' ? dartMisparsedGenericCall(node)?.typeName
+          : undefined;
+        const ownerId = this.nodeStack[this.nodeStack.length - 1];
+        if (typeNode && ownerId && isDartTypeName(typeNode)) {
+          this.unresolvedReferences.push({
+            fromNodeId: ownerId,
+            referenceName: getNodeText(typeNode, this.source),
+            referenceKind: 'references',
+            line: typeNode.startPosition.row + 1,
+            column: typeNode.startPosition.column,
+          });
+        }
+        // A generic constructor call the grammar read as comparisons and a dot
+        // shorthand, `(Future < void) > .delayed(d)`: the call, from where a
+        // parsed one starts, and the types it names (dartMisparsedCtor).
+        const ctor = nodeType === 'relational_expression' && ownerId ? dartMisparsedCtor(node) : undefined;
+        if (ctor && ownerId) {
+          this.unresolvedReferences.push({
+            fromNodeId: ownerId,
+            referenceName: `${ctor.type.text}.${ctor.name.text}`,
+            referenceKind: 'calls',
+            line: ctor.head.startPosition.row + 1,
+            column: ctor.head.startPosition.column,
+          });
+          for (const type of [ctor.type, ...ctor.typeArgs]) {
+            if (!isDartTypeName(type)) continue;
+            this.unresolvedReferences.push({
+              fromNodeId: ownerId,
+              referenceName: type.text,
+              referenceKind: 'references',
+              line: type.startPosition.row + 1,
+              column: type.startPosition.column,
+            });
+          }
+        }
+      }
 
       // Local variable type annotations inside a body — `const items: Foo[] = []`,
       // `const x: SomeType = svc.load()`. We deliberately do NOT create nodes for
@@ -6047,6 +8468,15 @@ export class TreeSitterExtractor {
       ) {
         const ownerId = this.nodeStack[this.nodeStack.length - 1];
         if (ownerId) this.extractVariableTypeAnnotation(node, ownerId);
+      }
+
+      // A Kotlin object expression in a body or an initializer, `object :
+      // Listener { … }`: an anonymous class with its own members, as Java's
+      // `new Listener() { … }` (extractKotlinObjectLiteral). Its header
+      // (constructor arguments, a delegate) is still this body's code.
+      if (this.language === 'kotlin' && nodeType === 'object_literal' &&
+        this.extractKotlinObjectLiteral(node, (header) => visitForCallsAndStructure(header, node))) {
+        return;
       }
 
       // Nested NAMED functions inside a body — function declarations and named
@@ -6099,11 +8529,17 @@ export class TreeSitterExtractor {
           this.extractFunction(node);
           return;
         }
+        // `Ctor.prototype.m = function () {…}` in a body — a module wrapper,
+        // a factory — is a method of the constructor declared beside it (#2966).
+        if (parent?.type === 'assignment_expression' && this.constructorMember(parent, node)) {
+          this.extractFunction(node);
+          return;
+        }
       }
 
       // Extract structural nodes found inside function bodies.
       // Each extract method visits its own children, so we return after extracting.
-      if (this.extractor!.classTypes.includes(nodeType)) {
+      if (this.isClassTypeNode(node, nodeType)) {
         const classification = this.extractor!.classifyClassNode?.(node) ?? 'class';
         if (classification === 'struct') this.extractStruct(node);
         else if (classification === 'enum') this.extractEnum(node);
@@ -6131,7 +8567,9 @@ export class TreeSitterExtractor {
       }
 
       for (const child of node.namedChildren) {
-        visitForCallsAndStructure(child);
+        if (child) {
+          visitForCallsAndStructure(child, node);
+        }
       }
     };
 
@@ -6155,11 +8593,9 @@ export class TreeSitterExtractor {
           column: superclass.startPosition.column,
         });
       }
-      for (let j = 0; j < node.namedChildCount; j++) {
-        const argList = node.namedChild(j);
+      for (const argList of node.namedChildren) {
         if (argList?.type !== 'parameterized_arguments') continue;
-        for (let k = 0; k < argList.namedChildCount; k++) {
-          const typeName = argList.namedChild(k);
+        for (const typeName of argList.namedChildren) {
           if (!typeName) continue;
           const typeId = typeName.namedChildren.find(
             (c: SyntaxNode) => c.type === 'type_identifier' || c.type === 'identifier'
@@ -6178,8 +8614,18 @@ export class TreeSitterExtractor {
       return;
     }
 
+    // Dart: the type an extension is `on` is one it depends on — `extension
+    // ReportX on Report`, `on List<Report>` (#2327). Not a supertype: a
+    // `references` edge, as a C# extension method's `this Report r` gets.
+    if (this.language === 'dart' && node.type === 'extension_declaration') {
+      for (const onType of node.childrenForFieldName('class')) {
+        if (onType) pushDartTypeRefs(onType, classId, (ref) => this.unresolvedReferences.push(ref));
+      }
+    }
+
     // Look for extends/implements clauses
     for (const child of node.namedChildren) {
+      if (!child) continue;
 
       // Dart: `class A = B with M implements I;` keeps its supertypes in a
       // `mixin_application` — the same shapes as a class body's clauses.
@@ -6267,7 +8713,7 @@ export class TreeSitterExtractor {
         const targets = typeList ? typeList.namedChildren : [child.namedChild(0)];
         for (const target of targets) {
           if (target) {
-            const name = getNodeText(target, this.source);
+            const name = supertypeName(target, this.source);
             this.unresolvedReferences.push({
               fromNodeId: classId,
               referenceName: name,
@@ -6276,6 +8722,24 @@ export class TreeSitterExtractor {
               column: target.startPosition.column,
             });
           }
+        }
+      }
+
+      // TypeScript: `interface Repo<T> extends Base, ns.Shape, Store<T>` — each
+      // supertype is a `type` of the extends_type_clause. A parameterized one
+      // (`generic_type`) is named by its `name` field: the index holds `Store`,
+      // never `Store<T>`.
+      if (child.type === 'extends_type_clause') {
+        for (const target of child.childrenForFieldName('type')) {
+          if (!target) continue;
+          const named = target.type === 'generic_type' ? getChildByField(target, 'name') ?? target : target;
+          this.unresolvedReferences.push({
+            fromNodeId: classId,
+            referenceName: getNodeText(named, this.source),
+            referenceKind: 'extends',
+            line: target.startPosition.row + 1,
+            column: target.startPosition.column,
+          });
         }
       }
 
@@ -6316,7 +8780,7 @@ export class TreeSitterExtractor {
         const targets = typeList ? typeList.namedChildren : child.namedChildren;
         for (const iface of targets) {
           if (iface) {
-            const name = getNodeText(iface, this.source);
+            const name = supertypeName(iface, this.source);
             this.unresolvedReferences.push({
               fromNodeId: classId,
               referenceName: name,
@@ -6329,10 +8793,13 @@ export class TreeSitterExtractor {
       }
 
       // Python superclass list: `class Flask(Scaffold, Mixin):`
-      // argument_list contains identifier children for each parent class
+      // argument_list contains identifier children for each parent class.
+      // A parameterized base, `class Leaf(Base[str])`, is a `subscript` whose
+      // value names the class; its full text (`Base[str]`) matched nothing.
       if (child.type === 'argument_list' && node.type === 'class_definition') {
-        for (const arg of child.namedChildren) {
-          if (arg.type === 'identifier' || arg.type === 'attribute') {
+        for (const base of child.namedChildren) {
+          const arg = base.type === 'subscript' ? base.childForFieldName('value') : base;
+          if (arg && (arg.type === 'identifier' || arg.type === 'attribute')) {
             const name = getNodeText(arg, this.source);
             this.unresolvedReferences.push({
               fromNodeId: classId,
@@ -6345,15 +8812,18 @@ export class TreeSitterExtractor {
         }
       }
 
-      // Go interface embedding: `type Querier interface { LabelQuerier; ... }`
-      // constraint_elem wraps the embedded interface type identifier
-      if (child.type === 'constraint_elem') {
-        const typeId = child.namedChildren.find((c: SyntaxNode) => c.type === 'type_identifier');
+      // Go interface embedding: `type IRouter interface { IRoutes; Group(…) }`.
+      // tree-sitter-go parses every element of an interface that is not a
+      // method as a `type_elem`; one holding a single named type embeds that
+      // interface. A union (`float32 | float64`), an underlying type (`~int`)
+      // or a lone basic type (`int64`) is a type-set constraint instead.
+      if (this.language === 'go' && child.type === 'type_elem') {
+        const terms = child.namedChildren.filter((c: SyntaxNode) => c.type !== 'comment');
+        const typeId = terms.length === 1 ? goEmbeddedTypeName(terms[0], this.source) : undefined;
         if (typeId) {
-          const name = getNodeText(typeId, this.source);
           this.unresolvedReferences.push({
             fromNodeId: classId,
-            referenceName: name,
+            referenceName: getNodeText(typeId, this.source),
             referenceKind: 'extends',
             line: typeId.startPosition.row + 1,
             column: typeId.startPosition.column,
@@ -6362,21 +8832,23 @@ export class TreeSitterExtractor {
       }
 
       // Go struct embedding: field_declaration without field_identifier
-      // e.g. `type DB struct { *Head; Queryable }` — no field name means embedded type
-      if (child.type === 'field_declaration') {
+      // e.g. `type DB struct { *Head; Queryable; sync.Mutex }` — no field name
+      // means an embedded type, read the way an interface's is.
+      // Go only: C, C++ and Objective-C members are field_declarations too, but
+      // nest their name inside the declarator (`Cache* cache_;`, `jv elems[];`,
+      // `Status Get(int);`), so this test read every such member's type as a
+      // supertype. Their supertypes come from base_class_clause / superclass.
+      if (this.language === 'go' && child.type === 'field_declaration') {
         const hasFieldIdentifier = child.namedChildren.some((c: SyntaxNode) => c.type === 'field_identifier');
-        if (!hasFieldIdentifier) {
-          const typeId = child.namedChildren.find((c: SyntaxNode) => c.type === 'type_identifier');
-          if (typeId) {
-            const name = getNodeText(typeId, this.source);
-            this.unresolvedReferences.push({
-              fromNodeId: classId,
-              referenceName: name,
-              referenceKind: 'extends',
-              line: typeId.startPosition.row + 1,
-              column: typeId.startPosition.column,
-            });
-          }
+        const typeId = hasFieldIdentifier ? undefined : goEmbeddedTypeName(getChildByField(child, 'type'), this.source);
+        if (typeId) {
+          this.unresolvedReferences.push({
+            fromNodeId: classId,
+            referenceName: getNodeText(typeId, this.source),
+            referenceKind: 'extends',
+            line: typeId.startPosition.row + 1,
+            column: typeId.startPosition.column,
+          });
         }
       }
 
@@ -6464,16 +8936,24 @@ export class TreeSitterExtractor {
 
       // Kotlin: `class Foo : Bar, Baz` → delegation_specifier > user_type > type_identifier
       // Also handles `class Foo : Bar()` → delegation_specifier > constructor_invocation > user_type
+      // and `class Foo : Baz by impl` → delegation_specifier > explicit_delegation > user_type:
+      // the class implements the interface it delegates (a function type names no class).
       if (child.type === 'delegation_specifier') {
         const userType = child.namedChildren.find((c: SyntaxNode) => c.type === 'user_type');
         const constructorInvocation = child.namedChildren.find((c: SyntaxNode) => c.type === 'constructor_invocation');
-        const target = userType ?? constructorInvocation;
+        const delegated = child.namedChildren
+          .find((c: SyntaxNode) => c.type === 'explicit_delegation')
+          ?.namedChildren.find((c: SyntaxNode) => c.type === 'user_type');
+        const target = userType ?? constructorInvocation ?? delegated;
         if (target) {
-          const typeId = target.type === 'user_type'
-            ? target.namedChildren.find((c: SyntaxNode) => c.type === 'type_identifier') ?? target
-            : target.namedChildren.find((c: SyntaxNode) => c.type === 'user_type')?.namedChildren.find((c: SyntaxNode) => c.type === 'type_identifier')
-              ?? target.namedChildren.find((c: SyntaxNode) => c.type === 'user_type') ?? target;
-          const name = getNodeText(typeId, this.source);
+          // `class K : Outer.Inner()` names the nested type by its whole
+          // path (`Outer.Inner`), type arguments left out — not `Outer`.
+          const typeNode = target.type === 'user_type'
+            ? target
+            : target.namedChildren.find((c: SyntaxNode) => c.type === 'user_type');
+          const ids = typeNode?.namedChildren.filter((c: SyntaxNode) => c.type === 'type_identifier') ?? [];
+          const typeId = ids[0] ?? typeNode ?? target;
+          const name = ids.length > 0 ? ids.map((c: SyntaxNode) => getNodeText(c, this.source)).join('.') : getNodeText(typeId, this.source);
           this.unresolvedReferences.push({
             fromNodeId: classId,
             referenceName: name,
@@ -6617,21 +9097,7 @@ export class TreeSitterExtractor {
   /**
    * Built-in/primitive type names that shouldn't create references
    */
-  private readonly BUILTIN_TYPES = new Set([
-    'string', 'number', 'boolean', 'void', 'null', 'undefined', 'never', 'any', 'unknown',
-    'object', 'symbol', 'bigint', 'true', 'false',
-    // Rust
-    'str', 'bool', 'i8', 'i16', 'i32', 'i64', 'i128', 'isize',
-    'u8', 'u16', 'u32', 'u64', 'u128', 'usize', 'f32', 'f64', 'char',
-    // Java/C#
-    'int', 'long', 'short', 'byte', 'float', 'double', 'char',
-    // Go
-    'int8', 'int16', 'int32', 'int64', 'uint8', 'uint16', 'uint32', 'uint64',
-    'float32', 'float64', 'complex64', 'complex128', 'rune', 'error',
-    // Scala (capitalized primitives + ubiquitous stdlib aliases)
-    'Int', 'Long', 'Short', 'Byte', 'Float', 'Double', 'Boolean', 'Char', 'Unit',
-    'String', 'Any', 'AnyRef', 'AnyVal', 'Nothing', 'Null',
-  ]);
+  private readonly BUILTIN_TYPES = BUILTIN_TYPE_NAMES;
 
   /**
    * Extract type references from type annotations on a function/method/field node.
@@ -6679,6 +9145,18 @@ export class TreeSitterExtractor {
             c.type === 'constructor_signature' ||
             c.type === 'factory_constructor_signature'
         ) ?? node;
+      }
+      // A redirecting factory names the class it constructs after `=`, then
+      // perhaps that class's constructor (`= _$QuestionImpl.fromJson`, which
+      // parses as two type_identifiers). Neither the constructor nor an import
+      // prefix is a type, and Dart writes types UpperCamel.
+      if (sig.type === 'redirecting_factory_constructor_signature') {
+        for (const child of sig.namedChildren) {
+          if (child.type !== 'type_identifier' || /^[_$]*[A-Z]/.test(child.text)) {
+            this.extractTypeRefsFromSubtree(child, nodeId);
+          }
+        }
+        return;
       }
       this.extractTypeRefsFromSubtree(sig, nodeId);
       return;
@@ -6767,13 +9245,49 @@ export class TreeSitterExtractor {
     // which would otherwise mis-emit as type references.
     const params = getChildByField(node, 'parameters');
     if (params) {
-      for (let i = 0; i < params.namedChildCount; i++) {
-        const child = params.namedChild(i);
+      for (const child of params.namedChildren) {
         if (!child || child.type !== 'parameter') continue;
         const paramType = getChildByField(child, 'type');
         if (paramType) this.walkCsharpTypePosition(paramType, nodeId);
       }
     }
+  }
+
+  /**
+   * A Dart 3.13 primary constructor in a class or enum header, `class
+   * Point(final Offset origin, {Size? size})`: the types its parameters name
+   * are the type's, as a field's declared type is, since a `final` or `var`
+   * parameter declares one (#3270). The native kernel's
+   * `primary_ctor_type_refs` mirrors it.
+   */
+  private extractDartPrimaryCtorRefs(node: SyntaxNode, ownerId: string): void {
+    if (this.language !== 'dart') return;
+    const ctor = getChildByField(node, 'primary_constructor');
+    const parameters = ctor ? getChildByField(ctor, 'parameters') : null;
+    if (parameters) pushDartTypeRefs(parameters, ownerId, (ref) => this.unresolvedReferences.push(ref));
+  }
+
+  /**
+   * A named Dart 3.13 primary constructor, `class Point.origin(final int x)`,
+   * is the type's named constructor as `Point.origin(…)` in its body would
+   * be: a method named `origin` that returns the type, which a call
+   * `Point.origin(…)` links. An unnamed one, like `Point()`, mints no node
+   * (#3270). The native kernel's `named_primary_ctor` mirrors it.
+   */
+  private extractDartNamedPrimaryCtor(node: SyntaxNode, typeName: string): void {
+    if (this.language !== 'dart') return;
+    const ctor = getChildByField(node, 'primary_constructor');
+    const name = ctor ? getChildByField(ctor, 'name') : null;
+    if (!ctor || name?.type !== 'identifier') return;
+    const parameters = getChildByField(ctor, 'parameters');
+    const signature = parameters ? getNodeText(parameters, this.source).trim() : '';
+    this.createNode('method', getNodeText(name, this.source), ctor, {
+      signature: signature || undefined,
+      visibility: 'public',
+      isAsync: false,
+      isStatic: false,
+      returnType: typeName,
+    });
   }
 
   /**
@@ -6791,8 +9305,7 @@ export class TreeSitterExtractor {
     if (this.language !== 'csharp') return;
     const paramList = node.namedChildren.find((c: SyntaxNode) => c.type === 'parameter_list');
     if (!paramList) return;
-    for (let i = 0; i < paramList.namedChildCount; i++) {
-      const param = paramList.namedChild(i);
+    for (const param of paramList.namedChildren) {
       if (!param || param.type !== 'parameter') continue;
       const paramType = getChildByField(param, 'type');
       if (paramType) this.walkCsharpTypePosition(paramType, ownerId);
@@ -6857,8 +9370,7 @@ export class TreeSitterExtractor {
     // `ref_type`, and any newer wrapping shapes the grammar adds.
     // Identifiers reached here are all type-positional (parameter/field
     // names are gated out before we descend).
-    for (let i = 0; i < node.namedChildCount; i++) {
-      const child = node.namedChild(i);
+    for (const child of node.namedChildren) {
       if (child) this.walkCsharpTypePosition(child, fromNodeId);
     }
   }
@@ -6914,8 +9426,7 @@ export class TreeSitterExtractor {
       return;
     }
     // optional_type / nullable_type / union_type / intersection_type / named_type → recurse
-    for (let i = 0; i < node.namedChildCount; i++) {
-      const child = node.namedChild(i);
+    for (const child of node.namedChildren) {
       if (child) this.walkPhpTypePosition(child, fromNodeId);
     }
   }
@@ -6955,8 +9466,7 @@ export class TreeSitterExtractor {
     }
 
     // Recurse into children (handles union_type, intersection_type, generic_type, etc.)
-    for (let i = 0; i < node.namedChildCount; i++) {
-      const child = node.namedChild(i);
+    for (const child of node.namedChildren) {
       if (child) {
         this.extractTypeRefsFromSubtree(child, fromNodeId);
       }
@@ -6980,8 +9490,7 @@ export class TreeSitterExtractor {
       const moduleName = name || path.basename(this.filePath).replace(/\.[^.]+$/, '');
       this.createNode('module', moduleName, node);
       // Continue visiting children (interface/implementation sections)
-      for (let i = 0; i < node.namedChildCount; i++) {
-        const child = node.namedChild(i);
+      for (const child of node.namedChildren) {
         if (child) this.visitNode(child);
       }
       return true;
@@ -7002,8 +9511,7 @@ export class TreeSitterExtractor {
 
     // declConsts → container; visit children for individual declConst
     if (nodeType === 'declConsts') {
-      for (let i = 0; i < node.namedChildCount; i++) {
-        const child = node.namedChild(i);
+      for (const child of node.namedChildren) {
         if (child?.type === 'declConst') {
           this.extractPascalConst(child);
         }
@@ -7019,8 +9527,7 @@ export class TreeSitterExtractor {
 
     // declTypes → container for type declarations
     if (nodeType === 'declTypes') {
-      for (let i = 0; i < node.namedChildCount; i++) {
-        const child = node.namedChild(i);
+      for (const child of node.namedChildren) {
         if (child) this.visitNode(child);
       }
       return true;
@@ -7028,8 +9535,7 @@ export class TreeSitterExtractor {
 
     // declVars → container for variable declarations
     if (nodeType === 'declVars') {
-      for (let i = 0; i < node.namedChildCount; i++) {
-        const child = node.namedChild(i);
+      for (const child of node.namedChildren) {
         if (child?.type === 'declVar') {
           const nameNode = getChildByField(child, 'name');
           if (nameNode) {
@@ -7041,7 +9547,7 @@ export class TreeSitterExtractor {
       return true;
     }
 
-    // defProc in implementation section → extract calls but don't create duplicate nodes
+    // defProc → attach the implementation to its declaration and extract calls.
     if (nodeType === 'defProc') {
       this.extractPascalDefProc(node);
       return true;
@@ -7071,8 +9577,7 @@ export class TreeSitterExtractor {
 
     // declSection → visit children (propagates visibility via getVisibility)
     if (nodeType === 'declSection') {
-      for (let i = 0; i < node.namedChildCount; i++) {
-        const child = node.namedChild(i);
+      for (const child of node.namedChildren) {
         if (child) this.visitNode(child);
       }
       return true;
@@ -7086,16 +9591,25 @@ export class TreeSitterExtractor {
 
     // interface/implementation sections → visit children
     if (nodeType === 'interface' || nodeType === 'implementation') {
-      for (let i = 0; i < node.namedChildCount; i++) {
-        const child = node.namedChild(i);
+      for (const child of node.namedChildren) {
         if (child) this.visitNode(child);
       }
       return true;
     }
 
-    // block (begin..end) → visit for calls
-    if (nodeType === 'block') {
-      this.visitPascalBlock(node);
+    // block (begin..end) → visit for calls. Outside a routine — a program's
+    // main block, `initialization` and `finalization` — the names in it are
+    // the unit's (#2514). Where the tree has errors, a block outside a routine
+    // (a `blockTr` there) may be the body of one whose header didn't parse;
+    // the source text says whose it is.
+    if (nodeType === 'block' || nodeType === 'blockTr' || nodeType === 'initialization' || nodeType === 'finalization') {
+      const outside = this.pascalScopes.length === 0;
+      if (outside) {
+        this.pascalScopes.push({ locals: new Map([['result', null]]), classQn: null, routine: null, startLine: 0 });
+      }
+      // A `blockTr` may also hold declarations, which are walked as they always were.
+      this.visitPascalBlock(node, nodeType === 'blockTr');
+      if (outside) this.pascalScopes.pop();
       return true;
     }
 
@@ -7106,13 +9620,28 @@ export class TreeSitterExtractor {
    * Extract a Pascal declType node (class, interface, enum, or type alias)
    */
   private extractPascalDeclType(node: SyntaxNode): void {
-    const nameNode = getChildByField(node, 'name');
+    const declared = getChildByField(node, 'name');
+    const swallowed = this.pascalSwallowedTypeName(node);
+    const nameNode = swallowed ?? declared;
     if (!nameNode) return;
     const name = getNodeText(nameNode, this.source);
+    // The type the grammar could not read keeps its name, as an alias, and
+    // the class it ran into starts at its own name.
+    if (swallowed && declared) this.createNode('type_alias', getNodeText(declared, this.source), declared);
+    const startAtName = (created: Node | null): void => {
+      if (!created || !swallowed) return;
+      created.startLine = swallowed.startPosition.row + 1;
+      created.startColumn = swallowed.startPosition.column;
+    };
 
     // Find the inner type declaration
     const declClass = node.namedChildren.find(
       (c: SyntaxNode) => c.type === 'declClass'
+    );
+    // A class or record helper (`TFooHelper = class helper for TFoo`) is a
+    // type of its own, whose methods are written like a class's.
+    const declHelper = node.namedChildren.find(
+      (c: SyntaxNode) => c.type === 'declHelper'
     );
     const declIntf = node.namedChildren.find(
       (c: SyntaxNode) => c.type === 'declIntf'
@@ -7121,26 +9650,29 @@ export class TreeSitterExtractor {
       (c: SyntaxNode) => c.type === 'type'
     );
 
-    if (declClass) {
-      const classNode = this.createNode('class', name, node);
+    if (declClass || declHelper) {
+      const body = (declClass ?? declHelper)!;
+      const classNode = this.createNode('class', name, node,
+        declHelper ? { signature: this.pascalHelperSignature(declHelper) } : undefined);
+      startAtName(classNode);
       if (classNode) {
         // Extract inheritance from typeref children of declClass
-        this.extractPascalInheritance(declClass, classNode.id);
+        if (declClass) this.extractPascalInheritance(declClass, classNode.id);
+        else this.extractPascalHelperTypes(declHelper!, classNode.id);
         // Visit class body
         this.nodeStack.push(classNode.id);
-        for (let i = 0; i < declClass.namedChildCount; i++) {
-          const child = declClass.namedChild(i);
+        for (const child of body.namedChildren) {
           if (child) this.visitNode(child);
         }
         this.nodeStack.pop();
       }
     } else if (declIntf) {
       const ifaceNode = this.createNode('interface', name, node);
+      startAtName(ifaceNode);
       if (ifaceNode) {
         // Visit interface members
         this.nodeStack.push(ifaceNode.id);
-        for (let i = 0; i < declIntf.namedChildCount; i++) {
-          const child = declIntf.namedChild(i);
+        for (const child of declIntf.namedChildren) {
           if (child) this.visitNode(child);
         }
         this.nodeStack.pop();
@@ -7155,8 +9687,7 @@ export class TreeSitterExtractor {
         if (enumNode) {
           // Extract enum members
           this.nodeStack.push(enumNode.id);
-          for (let i = 0; i < declEnum.namedChildCount; i++) {
-            const child = declEnum.namedChild(i);
+          for (const child of declEnum.namedChildren) {
             if (child?.type === 'declEnumValue') {
               const memberName = getChildByField(child, 'name');
               if (memberName) {
@@ -7181,8 +9712,7 @@ export class TreeSitterExtractor {
    */
   private extractPascalUses(node: SyntaxNode): void {
     const importText = getNodeText(node, this.source).trim();
-    for (let i = 0; i < node.namedChildCount; i++) {
-      const child = node.namedChild(i);
+    for (const child of node.namedChildren) {
       if (child?.type === 'moduleName') {
         const unitName = getNodeText(child, this.source);
         this.createNode('import', unitName, child, {
@@ -7240,11 +9770,260 @@ export class TreeSitterExtractor {
   }
 
   /**
-   * Extract calls and resolve method context from a Pascal defProc (implementation body).
-   * Does not create a new node — the declaration was already captured from the interface section.
+   * The types a helper names: the helper it descends from
+   * (`class helper(TBaseHelper) for TFoo`), which it extends, and the type it
+   * helps, after `for`, which it references (a helper is no subclass of it).
    */
+  private extractPascalHelperTypes(declHelper: SyntaxNode, classId: string): void {
+    let afterFor = false;
+    for (const child of declHelper.children) {
+      if (child.type === 'kFor') {
+        afterFor = true;
+      } else if (child.type === 'typeref') {
+        this.unresolvedReferences.push({
+          fromNodeId: classId,
+          referenceName: getNodeText(child, this.source),
+          referenceKind: afterFor ? 'references' : 'extends',
+          line: child.startPosition.row + 1,
+          column: child.startPosition.column,
+        });
+        if (afterFor) return;
+      }
+    }
+  }
+
+  /** A helper's head as written, spaces collapsed: `class helper for TFoo`, `record helper(TBase) for TFoo`. */
+  private pascalHelperSignature(declHelper: SyntaxNode): string {
+    let end = declHelper.startIndex;
+    let afterFor = false;
+    for (const child of declHelper.children) {
+      if (child.type === 'kFor') afterFor = true;
+      else if (afterFor && child.type === 'typeref') {
+        end = child.endIndex;
+        break;
+      }
+    }
+    return this.source.substring(declHelper.startIndex, end).replace(/\s+/g, ' ').trim();
+  }
+
+  /** Parameter types and modifiers identify overloads; names, grouping and defaults do not. */
+  private pascalRoutineParams(header: SyntaxNode): string[] {
+    return (getChildByField(header, 'args')?.namedChildren ?? [])
+      .filter((arg) => arg.type === 'declArg')
+      .flatMap((arg) => {
+        const modifier = arg.namedChildren.find((c) => c.type === 'kConst' || c.type === 'kVar' || c.type === 'kOut')?.type ?? '';
+        const type = this.pascalTypeTokens(getChildByField(arg, 'type'));
+        return arg.namedChildren.filter((c) => c.type === 'identifier').map(() => `${modifier}:${type}`);
+      });
+  }
+
+  /**
+   * The result type a function or an operator declares: `class operator
+   * Implicit(const A: TDocValue): RawUtf8` and its `: Boolean` overload
+   * differ by it alone. '' for a procedure.
+   */
+  private pascalRoutineResult(header: SyntaxNode): string {
+    // A header the parse broke can hold its result as a bare `typeref`.
+    return this.pascalTypeTokens(header.namedChildren.find((c) => c.type === 'type' || c.type === 'typeref') ?? null);
+  }
+
+  private pascalDeclaresOverload(header: SyntaxNode): boolean {
+    return header.namedChildren.some((c) => c.type === 'procAttribute' && c.namedChildren.some((a) => a.type === 'kOverload'));
+  }
+
+  private pascalTypeTokens(node: SyntaxNode | null): string {
+    if (!node || node.type === 'comment' || node.type === 'pp') return '';
+    return node.childCount ? node.children.map((c) => this.pascalTypeTokens(c)).join('') : getNodeText(node, this.source).toLowerCase();
+  }
+
+  /** Generic parameters can carry constraints only in the declaration. */
+  private pascalRoutineName(node: SyntaxNode | null): string {
+    if (!node) return '';
+    if (node.type === 'genericTpl') {
+      const arity = (getChildByField(node, 'args')?.namedChildren ?? [])
+        .filter((arg) => arg.type === 'genericArg')
+        .reduce((count, arg) => count + arg.namedChildren.filter((c) => c.type === 'identifier').length, 0);
+      return `${this.pascalRoutineName(getChildByField(node, 'entity'))}<${arity}>`;
+    }
+    if (node.type === 'genericDot') {
+      return `${this.pascalRoutineName(getChildByField(node, 'lhs'))}.${this.pascalRoutineName(getChildByField(node, 'rhs'))}`;
+    }
+    return getNodeText(node, this.source).trim().toLowerCase();
+  }
+
+  /**
+   * The class a `declType` declares when a type before it that the grammar
+   * cannot read ran into it: `TPercent = 0 .. 100;` (HeidiSQL's
+   * VirtualTrees) or `TBits = set of 0..255;` (mORMot) parses as one type
+   * declaration holding the next class, whose own `TArea =` is left as an
+   * error right before the class body. Null for any other declaration.
+   */
+  private pascalSwallowedTypeName(declType: SyntaxNode): SyntaxNode | null {
+    const parts = declType.namedChildren;
+    const at = parts.findIndex((c) => c.type === 'declClass' || c.type === 'declHelper' || c.type === 'declIntf');
+    const error = at > 0 ? parts[at - 1]! : null;
+    if (error?.type !== 'ERROR') return null;
+    const eq = error.namedChildren[error.namedChildCount - 1];
+    if (eq?.type !== 'kEq') return null;
+    // The last name before the `=`, wherever the broken type put it.
+    let name: SyntaxNode | null = null;
+    const walk = (n: SyntaxNode): void => {
+      if (n.startIndex >= eq.startIndex) return;
+      if (n.type === 'identifier') name = n;
+      else for (const c of n.namedChildren) walk(c);
+    };
+    walk(error);
+    const found = name as SyntaxNode | null;
+    return found && this.source.substring(found.endIndex, eq.startIndex).trim() === '' ? found : null;
+  }
+
+  private indexPascalRoutine(node: Node, header: SyntaxNode): void {
+    const parts = [this.pascalRoutineName(getChildByField(header, 'name'))];
+    for (let parent = header.parent; parent; parent = parent.parent) {
+      if (parent.type === 'declType') parts.unshift(this.pascalRoutineName(this.pascalSwallowedTypeName(parent) ?? getChildByField(parent, 'name')));
+    }
+    const params = this.pascalRoutineParams(header);
+    const implementation = header.parent?.type === 'defProc' ? header.parent : undefined;
+    const candidate: PascalRoutineCandidate = {
+      node,
+      params,
+      signature: params.join(';'),
+      result: this.pascalRoutineResult(header),
+      implemented: implementation !== undefined,
+      overloaded: this.pascalDeclaresOverload(header),
+      body: implementation,
+    };
+    // Bare names belong to free routines, never to a namesake class method.
+    for (let i = 0; i < (node.kind === 'method' ? parts.length - 1 : 1); i++) {
+      const key = parts.slice(i).join('.');
+      const candidates = this.pascalRoutineIndex.get(key);
+      if (candidates) candidates.push(candidate);
+      else this.pascalRoutineIndex.set(key, [candidate]);
+    }
+  }
+
+  /**
+   * Where an implementation's source runs, header to body end. Null when the
+   * parse joined no body to the header. A parse error the routine above ran
+   * into (DelphiMVCFramework's `const [ref] Src` parameter) starts it at
+   * its own header, not the routine above's.
+   */
+  private pascalImplementationRange(node: SyntaxNode, header: SyntaxNode): { start: { row: number; column: number }; end: { row: number; column: number } } | null {
+    if (!node.hasError) return { start: node.startPosition, end: node.endPosition };
+    let body: SyntaxNode | null = null;
+    for (const child of node.namedChildren) {
+      if (child.type === 'defProc' && (body || child.startPosition.column <= node.startPosition.column)) {
+        if (!body) return null;
+        break;
+      }
+      if (!body && (child.type === 'block' || child.type === 'asm')) body = child;
+    }
+    if (!body) return null;
+    const terminator = body.nextSibling;
+    // The header's own keyword, before its name: what comes before it there
+    // is the routine above, which the error ran into.
+    const parts = header.children;
+    const name = getChildByField(header, 'name');
+    let at = name ? parts.findIndex((p) => p.startIndex === name.startIndex) - 1 : -1;
+    if (at >= 0 && PASCAL_ROUTINE_KEYWORDS.has(parts[at]!.type)) {
+      if (at > 0 && parts[at - 1]!.type === 'kClass') at--;
+    } else {
+      at = 0;
+    }
+    return { start: parts[at]?.startPosition ?? header.startPosition, end: (terminator?.type === ';' ? terminator : body).endPosition };
+  }
+
+  /**
+   * Keep the declaration's identity and metadata, but return its
+   * implementation as source. A second implementation of the routine, under
+   * `{$IFDEF}`, joins the first one's range when only directives and
+   * comments stand between them (mORMot's `{$ifdef CPUX64}` assembler beside
+   * its Pascal version); else the first stays the routine's source.
+   */
+  private locatePascalRoutine(routine: Node, candidate: PascalRoutineCandidate | undefined, node: SyntaxNode, header: SyntaxNode): void {
+    const range = this.pascalImplementationRange(node, header);
+    if (!range) return;
+    const first = candidate?.body;
+    if (first && first.startIndex !== node.startIndex) {
+      if (!this.pascalTwinImplementations(first, node)) return;
+    } else {
+      routine.startLine = range.start.row + 1;
+      routine.startColumn = range.start.column;
+    }
+    routine.endLine = range.end.row + 1;
+    routine.endColumn = range.end.column;
+    if (candidate) candidate.body = node;
+  }
+
+  /** Whether only directives and comments stand between two implementations. */
+  private pascalTwinImplementations(first: SyntaxNode, second: SyntaxNode): boolean {
+    for (let sibling = second.previousSibling; sibling; sibling = sibling.previousSibling) {
+      if (sibling.startIndex === first.startIndex) return true;
+      if (sibling.type !== 'pp' && sibling.type !== 'comment') return false;
+    }
+    return false;
+  }
+
+  /**
+   * The declaration an implementation header implements, of the routines of
+   * its name:
+   *  - the one with its parameter and result types. When `{$IFDEF}` branches
+   *    declare it twice alike (SynEdit's `AddKey`), the first not yet
+   *    implemented; an implemented one for a second body.
+   *  - for a header that leaves out its parameters, the routine that is not
+   *    overloaded.
+   *  - else the one not yet implemented that its parameters fit best, with at
+   *    least half their types alike: gnugettext implements an overload
+   *    declared with `Number: Longint` as `Number: Integer`.
+   */
+  private pascalDeclarationOf(candidates: PascalRoutineCandidate[], header: SyntaxNode): PascalRoutineCandidate | undefined {
+    if (candidates.length === 0) return undefined;
+    const params = this.pascalRoutineParams(header);
+    const signature = params.join(';');
+    const result = this.pascalRoutineResult(header);
+    const exact = candidates.filter((c) => c.signature === signature && c.result === result);
+    if (exact.length > 0) return exact.find((c) => !c.implemented) ?? exact[0];
+    if (!getChildByField(header, 'args')) {
+      // `procedure Run; overload;` is an overload of its own, with no parameters.
+      if (this.pascalDeclaresOverload(header)) return undefined;
+      const plain = candidates.length === 1 ? candidates : candidates.filter((c) => !c.overloaded);
+      return plain.find((c) => !c.implemented) ?? (plain.length === 1 && !plain[0]!.overloaded ? plain[0] : undefined);
+    }
+    const open = candidates.filter((c) => !c.implemented);
+    // An unmatched, non-overloaded declaration is unique even when the body
+    // qualifies a type differently.
+    if (candidates.length === 1 && open.length === 1 && !open[0]!.overloaded) return open[0];
+    const typeOf = (param: string): string => {
+      const type = param.slice(param.indexOf(':') + 1);
+      return PASCAL_TYPE_SYNONYMS.get(type) ?? type;
+    };
+    const modifierOf = (param: string): string => param.slice(0, param.indexOf(':'));
+    let best: PascalRoutineCandidate | undefined;
+    let bestScore = -1;
+    let tied = false;
+    for (const c of open) {
+      if (c.params.length !== params.length) continue;
+      let types = 0;
+      let modifiers = 0;
+      for (let i = 0; i < params.length; i++) {
+        if (typeOf(params[i]!) === typeOf(c.params[i]!)) types++;
+        if (modifierOf(params[i]!) === modifierOf(c.params[i]!)) modifiers++;
+      }
+      if (types * 2 < params.length) continue;
+      const score = types * 4 + modifiers * 2 + (c.result === result ? 1 : 0);
+      if (score > bestScore) {
+        best = c;
+        bestScore = score;
+        tied = false;
+      } else if (score === bestScore) {
+        tied = true;
+      }
+    }
+    return tied ? undefined : best;
+  }
+
+  /** Match a Pascal implementation to its declaration without merging overloads. */
   private extractPascalDefProc(node: SyntaxNode): void {
-    // Find the matching declaration node by name to use as call parent
     const declProc = node.namedChildren.find(
       (c: SyntaxNode) => c.type === 'declProc'
     );
@@ -7253,78 +10032,193 @@ export class TreeSitterExtractor {
     const nameNode = getChildByField(declProc, 'name');
     if (!nameNode) return;
     const fullName = getNodeText(nameNode, this.source).trim();
-    // fullName is like "TAuthService.Create"
-    const shortName = fullName.includes('.') ? fullName.split('.').pop()! : fullName;
-    const fullNameKey = fullName.toLowerCase();
-    const shortNameKey = shortName.toLowerCase();
-
-    // Build method index on first use (O(n) once, then O(1) per lookup)
-    if (!this.methodIndex) {
-      this.methodIndex = new Map();
-      for (const n of this.nodes) {
-        if (n.kind === 'method' || n.kind === 'function') {
-          const nameKey = n.name.toLowerCase();
-          // Keep first seen short-name mapping to avoid silently overwriting earlier entries.
-          if (!this.methodIndex.has(nameKey)) {
-            this.methodIndex.set(nameKey, n.id);
-          }
-
-          // For Pascal methods, also index qualified forms (e.g. TAuthService.Create).
-          if (n.kind === 'method') {
-            const qualifiedParts = n.qualifiedName.split('::');
-            if (qualifiedParts.length >= 2) {
-              // Create suffix keys so both "Module.Class.Method" and "Class.Method" can resolve.
-              for (let i = 0; i < qualifiedParts.length - 1; i++) {
-                const scopedName = qualifiedParts.slice(i).join('.').toLowerCase();
-                this.methodIndex.set(scopedName, n.id);
-              }
-            }
-          }
-        }
-      }
-    }
-
-    let parentId =
-      this.methodIndex.get(fullNameKey) ||
-      this.methodIndex.get(shortNameKey);
+    const fullNameKey = this.pascalRoutineName(nameNode);
+    const shortNameKey = fullNameKey.split('.').pop()!.replace(/<\d+>$/, '');
+    const candidates = this.pascalRoutineIndex.get(fullNameKey) ?? [];
+    let candidate = this.pascalDeclarationOf(candidates, declProc);
+    let routine = candidate?.node;
 
     // No existing node? This is an implementation-only **free** procedure/function
     // (`procedure Helper; begin … end;` with no interface declaration and not a
-    // class method). Create a function node so its body's calls attribute to it,
-    // not to the enclosing file/module. A method (`TClass.Method`, a dotted name)
-    // always has a node from its class declaration, so this only fires for free
-    // routines — and the methodIndex lookup above already covers interface-declared
-    // free routines, so there's no duplicate.
-    if (!parentId && !fullName.includes('.')) {
+    // class method). An ambiguous declaration stays unmatched.
+    if (
+      !routine && !fullNameKey.includes('.') &&
+      (candidates.length === 0 || getChildByField(declProc, 'args') || candidates.every((c) => c.implemented))
+    ) {
       const fnNode = this.createNode('function', fullName, declProc, {
-        signature: this.extractor?.getSignature?.(declProc, this.source),
+        signature: this.extractor?.getSignature?.(declProc, this.signatureSource),
         visibility: this.extractor?.getVisibility?.(declProc),
       });
       if (fnNode) {
-        parentId = fnNode.id;
-        this.methodIndex.set(fullNameKey, fnNode.id);
-        if (!this.methodIndex.has(shortNameKey)) this.methodIndex.set(shortNameKey, fnNode.id);
+        routine = fnNode;
+        candidate = this.pascalRoutineIndex.get(fullNameKey)?.find((c) => c.node === fnNode);
       }
     }
 
-    if (!parentId) parentId = this.nodeStack[this.nodeStack.length - 1];
+    if (routine) this.locatePascalRoutine(routine, candidate, node, declProc);
+    if (candidate) candidate.implemented = true;
+    const parentId = routine?.id ?? this.nodeStack[this.nodeStack.length - 1];
     if (!parentId) return;
 
-    // Visit the block for calls
-    const block = node.namedChildren.find(
-      (c: SyntaxNode) => c.type === 'block'
-    );
-    if (block) {
-      this.nodeStack.push(parentId);
-      this.visitPascalBlock(block);
-      this.nodeStack.pop();
-    }
+    // `TList<T>.Add` belongs to `TList`, whose node may spell its parameters
+    // with their constraints (`TList<T: class>`).
+    const owner = fullName.includes('.') ? fullName.replace(/<[^>]*>/g, '').split('.').slice(0, -1).join('::') : null;
+    const routineId = parentId;
+    // What a routine nested in this one is qualified under: the routine's
+    // node, or its name as written when the implementation matched none.
+    const qualifiedName = (): string => routine?.qualifiedName ?? fullName.replace(/<[^>]*>/g, '').split('.').join('::');
+    this.walkPascalRoutine(node, routineId, owner, shortNameKey, qualifiedName);
   }
 
   /**
-   * Extract function calls from a Pascal expression
+   * A routine's declarations and body, walked for its calls with the routine
+   * as their caller. A routine nested in it (`procedure Inner;` between its
+   * header and `begin`) is a function of its own, qualified under it
+   * (`TFoo::Bar::Inner`), whose calls are its own; it sees the names the
+   * routine declares above it, as the routine's body sees them all.
    */
-  private extractPascalCall(node: SyntaxNode): void {
+  private walkPascalRoutine(node: SyntaxNode, routineId: string, classQn: string | null, routine: string, qualifiedName: () => string): void {
+    const locals = this.pascalRoutineLocals(node, true);
+    this.pascalScopes.push({ locals, classQn, routine, startLine: node.startPosition.row + 1 });
+    this.nodeStack.push(routineId);
+    let block: SyntaxNode | null = null;
+    const misplaced: SyntaxNode[] = [];
+    const broken = node.hasError;
+    for (const c of node.namedChildren) {
+      if (c.type === 'declVars' || c.type === 'declConsts') {
+        for (const decl of c.namedChildren) this.declarePascalLocal(locals, decl);
+      } else if (c.type === 'defProc') {
+        // A nested routine comes before the body. Where the routine's tree
+        // has errors, its parse can swallow the unit's routines after it,
+        // which start their lines where it does: those are the unit's.
+        if (block || (broken && c.startPosition.column <= node.startPosition.column)) misplaced.push(c);
+        else this.extractPascalNestedRoutine(c, classQn, qualifiedName());
+      } else if (c.type === 'block' && !block) {
+        // The first: `{$IFDEF}`s around two bodies leave a second.
+        block = c;
+      }
+    }
+    if (block) this.visitPascalBlock(block);
+    this.nodeStack.pop();
+    this.pascalScopes.pop();
+    for (const c of misplaced) this.extractPascalDefProc(c);
+  }
+
+  /** A routine nested in another (see walkPascalRoutine), under the qualified name of the one it is nested in. */
+  private extractPascalNestedRoutine(node: SyntaxNode, classQn: string | null, outerQualifiedName: string): void {
+    const declProc = node.namedChildren.find((c: SyntaxNode) => c.type === 'declProc');
+    const nameNode = declProc ? getChildByField(declProc, 'name') : null;
+    if (!declProc || nameNode?.type !== 'identifier') return;
+    const name = getNodeText(nameNode, this.source);
+    const qualifiedName = `${outerQualifiedName}::${name}`;
+    const fn = this.createNode('function', name, node, {
+      qualifiedName,
+      signature: this.extractor?.getSignature?.(declProc, this.signatureSource),
+    });
+    if (!fn) return;
+    this.walkPascalRoutine(node, fn.id, classQn, name.toLowerCase(), () => qualifiedName);
+  }
+
+  /**
+   * The names a routine (a `defProc`) or an anonymous method (a `lambda`)
+   * declares before its body, lowercased, with the class or record type each
+   * is declared with (null when it has none, or none a name can stand for):
+   * parameters, `var`/`const` sections and `Result` (with `headerOnly`, the
+   * parameters and `Result`; walkPascalRoutine adds the sections in order).
+   * The body's inline declarations join as the walk reaches them
+   * (`declarePascalInline`). A bare name among them is the routine's own,
+   * never a call. A nested routine's name is not: it is a routine to call.
+   */
+  private pascalRoutineLocals(routine: SyntaxNode, headerOnly = false): Map<string, string | null> {
+    const names = new Map<string, string | null>();
+    const header = routine.type === 'lambda' ? routine : routine.namedChildren.find((c: SyntaxNode) => c.type === 'declProc');
+    names.set('result', this.pascalTypeName(header?.namedChildren.find((c: SyntaxNode) => c.type === 'typeref')));
+    const args = header?.namedChildren.find((c: SyntaxNode) => c.type === 'declArgs');
+    for (const arg of args?.namedChildren ?? []) {
+      if (arg.type === 'declArg') this.declarePascalLocal(names, arg);
+    }
+    if (headerOnly) return names;
+    for (const c of routine.namedChildren) {
+      if (c.type === 'declVars' || c.type === 'declConsts') {
+        for (const decl of c.namedChildren) this.declarePascalLocal(names, decl);
+      }
+    }
+    return names;
+  }
+
+  /** The names a parameter, `var` or `const` declaration declares, with the type it gives them (see pascalRoutineLocals). */
+  private declarePascalLocal(names: Map<string, string | null>, decl: SyntaxNode): void {
+    const type = this.pascalLocalTypeName(decl.namedChildren.find((c: SyntaxNode) => c.type === 'type' || c.type === 'typeref'));
+    for (const c of decl.namedChildren) {
+      if (c.type === 'identifier') names.set(getNodeText(c, this.source).toLowerCase(), type);
+    }
+  }
+
+  /** A local's declared type as pascalTypeName names it, or PASCAL_ROUTINE_TYPE for a routine type written out. */
+  private pascalLocalTypeName(type: SyntaxNode | null | undefined): string | null {
+    if (type?.type === 'type' && type.namedChild(0)?.type === 'declProcRef') return PASCAL_ROUTINE_TYPE;
+    return this.pascalTypeName(type);
+  }
+
+  /**
+   * A name a routine's body declares where it stands — an inline `var`, a
+   * `for` or `for … in` loop's variable, an `on E: EFoo do` handler's — joins
+   * the routine's locals before the code that uses it is walked.
+   */
+  private declarePascalInline(node: SyntaxNode): void {
+    const locals = this.pascalScopes[this.pascalScopes.length - 1]?.locals;
+    if (!locals) return;
+    const declare = (id: SyntaxNode | null | undefined, type: string | null): void => {
+      if (id?.type !== 'identifier') return;
+      const name = getNodeText(id, this.source).toLowerCase();
+      // A loop over a variable the `var` section declares keeps its type.
+      if (type !== null || !locals.has(name)) locals.set(name, type);
+    };
+    switch (node.type) {
+      case 'varAssignDef':
+      case 'varDef': {
+        let type = this.pascalLocalTypeName(node.namedChildren.find((c: SyntaxNode) => c.type === 'typeref' || c.type === 'type'));
+        const value = node.parent?.type === 'assignment' ? node.parent.namedChild(node.parent.namedChildCount - 1) : null;
+        if (!type && value?.type === 'exprDot') {
+          // `var List := TStringList.Create;`
+          const [cls, ctor] = [value.namedChild(0), value.namedChild(value.namedChildCount - 1)];
+          if (cls?.type === 'identifier' && ctor?.type === 'identifier' && /^create$/i.test(getNodeText(ctor, this.source))) {
+            type = getNodeText(cls, this.source);
+          }
+        }
+        declare(node.namedChildren.find((c: SyntaxNode) => c.type === 'identifier'), type);
+        return;
+      }
+      case 'foreach':
+        declare(getChildByField(node, 'iterator'), null);
+        return;
+      case 'for':
+        declare(node.namedChildren.find((c: SyntaxNode) => c.type === 'assignment')?.namedChild(0), null);
+        return;
+      case 'exceptionHandler':
+        declare(getChildByField(node, 'variable'), this.pascalTypeName(node.namedChildren.find((c: SyntaxNode) => c.type === 'typeref')));
+        return;
+    }
+  }
+
+  /** The class or record name a declared type (`type`/`typeref`) stands for: `TFoo`, `Sys.TFoo` → `TFoo`, `TList<T>` → `TList`. */
+  private pascalTypeName(type: SyntaxNode | null | undefined): string | null {
+    let ref = type?.type === 'type' ? type.namedChild(0) : type;
+    if (ref?.type !== 'typeref') return null;
+    ref = ref.namedChild(0);
+    if (ref?.type === 'typerefDot') ref = ref.namedChild(ref.namedChildCount - 1);
+    else if (ref?.type === 'typerefTpl') ref = ref.namedChild(0);
+    return ref?.type === 'identifier' ? getNodeText(ref, this.source) : null;
+  }
+
+  /**
+   * Extract function calls from a Pascal expression. A `receiverLink` call is
+   * a link inside another call's receiver chain (#2547): it is recorded only
+   * when it can be named precisely — `Obj.Method`, a bare routine, or a
+   * `TFoo.Factory().Method` chain — never as the bare method name a longer
+   * chain like `Client.New.BaseURL(…)` would leave, which matches namesakes.
+   */
+  private extractPascalCall(node: SyntaxNode, receiverLink = false): void {
     if (this.nodeStack.length === 0) return;
     const callerId = this.nodeStack[this.nodeStack.length - 1];
     if (!callerId) return;
@@ -7356,12 +10250,14 @@ export class TreeSitterExtractor {
           innerCallee = getNodeText(innerFirst, this.source);
         }
         // Gate on the Delphi type-naming convention — `TFoo` classes / `IFoo`
-        // interfaces — so a class-factory chain re-encodes but a capitalized
-        // VARIABLE/parameter chain (Pascal capitalizes locals too: `Curve.X().Y()`,
-        // `Self.X().Y()`) stays bare and keeps its existing bare-name resolution.
-        calleeName = innerCallee && /^[TI][A-Z]/.test(innerCallee)
-          ? `${innerCallee}().${method}`
-          : method;
+        // interfaces — so a class-factory chain re-encodes. Any other chain
+        // (`FPanel.Series().Clear(1)`, `Self.X().Y()`) is typed link by link
+        // (#2550), never left to the outer method's bare name.
+        if (innerCallee && /^[TI][A-Z]/.test(innerCallee)) calleeName = `${innerCallee}().${method}`;
+        else this.pushPascalChainCall(firstChild, 'args', node);
+      } else if (firstChild.namedChild(0)?.type === 'exprDot') {
+        // `FPanel.Series.Clear(1)`, `TLog.Create.Write('x')` (#2550).
+        this.pushPascalChainCall(firstChild, 'args', node);
       } else {
         // Qualified call: Obj.Method(...)
         const identifiers = firstChild.namedChildren.filter(
@@ -7373,9 +10269,17 @@ export class TreeSitterExtractor {
       }
     } else if (firstChild.type === 'identifier') {
       calleeName = getNodeText(firstChild, this.source);
+    } else if (firstChild.type === 'inherited') {
+      // `inherited Run(N)`: the ancestor's `Run` (see pushPascalInheritedCall).
+      this.pushPascalInheritedCall(firstChild);
     }
 
-    if (calleeName) {
+    const vagueLink = receiverLink && firstChild.type === 'exprDot' && !calleeName.includes('.');
+    // In a `with` body a bare `Delete(I)` or `Assign(X)` may be the `with`
+    // object's member rather than the System unit's or the class's: which one
+    // the object's type would have to say (see resolution/pascal-scope).
+    const withMember = this.pascalWithDepth > 0 && firstChild.type === 'identifier' && PASCAL_SYSTEM_NAMES.has(calleeName.toLowerCase());
+    if (calleeName && !vagueLink && !withMember) {
       this.unresolvedReferences.push({
         fromNodeId: callerId,
         referenceName: calleeName,
@@ -7385,6 +10289,12 @@ export class TreeSitterExtractor {
       });
     }
 
+    // The calls in the callee itself: a chained call's receiver, like
+    // `MD5FileSized(…)` in `MD5FileSized(…).IsSame(AKey)` (#2547), or the call
+    // whose result is called in `GetHandler()(X)`.
+    if (firstChild.type === 'exprDot') this.extractPascalReceiverCalls(firstChild.namedChild(0));
+    else if (firstChild.type !== 'identifier' && firstChild.type !== 'inherited') this.extractPascalReceiverCalls(firstChild);
+
     // Also visit arguments for nested calls
     const args = node.namedChildren.find(
       (c: SyntaxNode) => c.type === 'exprArgs'
@@ -7392,6 +10302,57 @@ export class TreeSitterExtractor {
     if (args) {
       this.visitPascalBlock(args);
     }
+  }
+
+  /**
+   * The calls inside the receiver of a Pascal call or member access, which
+   * the outer reference doesn't cover (#2547): `MD5FileSized(…)` and the
+   * `TMeta.ExtendedPath(APath)` in its arguments for
+   * `MD5FileSized(TMeta.ExtendedPath(APath)).IsSame(AKey)`, `A(1)` in
+   * `A(1).B.C`, `GetIndex(x)` in `List[GetIndex(x)].Free`. A paren'd call
+   * there is a call like any other. A paren-less link (`B` in `A.B.C`, `GetList`
+   * in `GetList.Count`) is read for its value, which a function gives
+   * (#2514): it is recorded as a paren-less name. A typecast
+   * (`TButton(Sender)`) is written like a call; resolution tells it apart by
+   * what the name resolves to.
+   */
+  private extractPascalReceiverCalls(node: SyntaxNode | null, names = true): void {
+    if (!node) return;
+    switch (node.type) {
+      case 'identifier':
+        if (names) this.extractPascalParenlessName(node, null);
+        return;
+      case 'exprCall':
+        this.extractPascalReceiverCall(node, true);
+        return;
+      case 'exprDot':
+        if (names) this.extractPascalParenlessName(node, null);
+        this.extractPascalReceiverCalls(node.namedChild(0), names);
+        return;
+      case 'exprTpl':
+        // `TList<Integer>.Create`: a generic type's name, not a value's.
+        this.extractPascalReceiverCalls(node.namedChild(0), false);
+        return;
+      case 'inherited':
+        // `inherited GetList.Count`, `inherited Items[I]`: the ancestor's.
+        this.pushPascalInheritedCall(node);
+        return;
+      case 'exprSubscript': {
+        this.extractPascalReceiverCalls(node.namedChild(0), names);
+        const index = node.namedChildren.find((c: SyntaxNode) => c.type === 'exprArgs');
+        if (index) this.visitPascalBlock(index);
+        return;
+      }
+      default:
+        this.visitPascalBlock(node);
+    }
+  }
+
+  /** A receiver call, read as any call is, its arguments' routine values included (#756). */
+  private extractPascalReceiverCall(call: SyntaxNode, receiverLink: boolean): void {
+    this.extractPascalCall(call, receiverLink);
+    const args = call.namedChildren.find((c: SyntaxNode) => c.type === 'exprArgs');
+    if (args) this.maybeCaptureFnRefs(args, 'exprArgs');
   }
 
   /**
@@ -7433,10 +10394,14 @@ export class TreeSitterExtractor {
       if (innerCallee && /^[TI][A-Z]/.test(innerCallee)) {
         calleeName = `${innerCallee}().${method}`;
         // The T/I-prefixed inner is itself a real call — record it too.
-        if (receiver.type === 'exprCall') this.extractPascalCall(receiver);
+        if (receiver.type === 'exprCall') this.extractPascalReceiverCall(receiver, false);
         else this.extractPascalParenlessCall(receiver);
       } else {
-        calleeName = method; // non-class receiver: a bare method ref (no field-access ref)
+        // A chain through members and functions (`FPanel.Series.BeginUpdate;`)
+        // runs a method of what its links are declared to be, never a
+        // namesake of its last name (#2550).
+        this.pushPascalChainCall(node, 'call', node);
+        this.extractPascalReceiverCalls(receiver); // `MD5FileSized(…).Reset;` (#2547)
       }
     } else {
       // Simple: `Obj.Method` → the dotted name (resolves via the receiver / bare name).
@@ -7444,6 +10409,7 @@ export class TreeSitterExtractor {
         .filter((c: SyntaxNode) => c.type === 'identifier')
         .map((id: SyntaxNode) => getNodeText(id, this.source))
         .join('.');
+      this.extractPascalReceiverCalls(receiver); // `List[GetIndex(x)].Free;`
     }
 
     if (calleeName) {
@@ -7458,16 +10424,142 @@ export class TreeSitterExtractor {
   }
 
   /**
-   * Recursively visit a Pascal block/statement tree for call expressions
+   * The outer method of a Pascal call through a chain of members and
+   * functions (#2550): `FPanel.Series.BeginUpdate;` (`call`, a statement) or
+   * `FPanel.Series().Clear(1)`, `TLog.Create.Write('x')` (`args`, written with
+   * its arguments). Recorded as `{mode@Class}.Head.Link.Method` (see
+   * resolution/pascal-scope), which links the method of what each link is
+   * declared to be or nothing, never a namesake of the last name; a head the
+   * routine declares is written as its declared type (`:TPanel`). In a
+   * `with` body, where a name may be the `with` object's member, only a chain
+   * from `Self` or from a name the routine declares with its type is
+   * recorded (`with PEMRPolyLine(R)^ do E.Canvas.MoveToI(…)`). Nothing is
+   * recorded for a chain with a link that is no name (`Items[0].Series.Clear`).
    */
-  private visitPascalBlock(node: SyntaxNode): void {
-    for (let i = 0; i < node.namedChildCount; i++) {
-      const child = node.namedChild(i);
+  private pushPascalChainCall(callee: SyntaxNode, mode: 'call' | 'args', at: SyntaxNode): void {
+    if (this.isPascalHeaderName(callee)) return;
+    const callerId = this.nodeStack[this.nodeStack.length - 1];
+    const scope = this.pascalScopeAt(at.startPosition.row + 1);
+    const links = this.pascalChainLinks(callee);
+    if (!callerId || !scope || !links) return;
+    const local = this.pascalLocalType(links[0]!.toLowerCase(), scope.locals);
+    if (this.pascalWithDepth > 0 && !local && links[0]!.toLowerCase() !== 'self') return;
+    if (local !== undefined) {
+      if (local === null || local === PASCAL_ROUTINE_TYPE) return;
+      links[0] = `:${local}`;
+    }
+    this.unresolvedReferences.push({
+      fromNodeId: callerId,
+      referenceName: `{${mode}${scope.classQn ? `@${scope.classQn}` : ''}}.${links.join('.')}`,
+      referenceKind: 'references',
+      line: at.startPosition.row + 1,
+      column: at.startPosition.column,
+    });
+  }
+
+  /**
+   * The links of a Pascal chain of names and calls, head first, the calls'
+   * arguments and dereferences left out (`Logger.TLog.Create().Write` →
+   * Logger, TLog, Create, Write; `GetPanel(1).Series` → GetPanel, Series;
+   * `a^.Copy` → a, Copy, as Delphi dereferences a pointer for a member
+   * anyway), or null when a link is anything else (an index, a cast in
+   * parentheses, a generic type).
+   */
+  private pascalChainLinks(node: SyntaxNode): string[] | null {
+    const links: string[] = [];
+    let n: SyntaxNode | null = node;
+    while (n?.type === 'exprDot' || n?.type === 'exprCall' ||
+        (n?.type === 'exprUnary' && n.namedChild(n.namedChildCount - 1)?.type === 'kHat')) {
+      if (n.type === 'exprDot') {
+        const last = n.namedChild(n.namedChildCount - 1);
+        if (last?.type !== 'identifier') return null;
+        links.unshift(getNodeText(last, this.source));
+      }
+      n = n.namedChild(0);
+    }
+    if (n?.type !== 'identifier') return null;
+    links.unshift(getNodeText(n, this.source));
+    return links;
+  }
+
+  /**
+   * A Pascal `inherited` call, which runs a method of an ancestor of the
+   * routine's class: `inherited Run(N)`, `inherited Run`, `Result :=
+   * inherited Value`, or a bare `inherited;`, which runs the routine's own
+   * name with the parameters it was given. Recorded as
+   * `{inherited@Class}.Name`, a bare one as `{inherited/N@Class}.Name` with
+   * the routine's parameter count (see resolution/pascal-scope), which links
+   * the method of the nearest ancestor that declares the name, never the
+   * class's own. Nothing is recorded outside a method, nor for a name the
+   * statement assigns to (`inherited Items[I] := X`, a property's).
+   */
+  private pushPascalInheritedCall(inherited: SyntaxNode): void {
+    const callerId = this.nodeStack[this.nodeStack.length - 1];
+    const scope = this.pascalScopeAt(inherited.startPosition.row + 1);
+    if (!callerId || !scope?.classQn) return;
+    const target = inherited.parent?.type === 'exprSubscript' ? inherited.parent : inherited;
+    if (target.parent?.type === 'assignment' && target.parent.namedChild(0)?.id === target.id) return;
+    const id = inherited.namedChildren.find((c: SyntaxNode) => c.type === 'identifier');
+    let name: string;
+    let arity = '';
+    if (id) {
+      name = getNodeText(id, this.source);
+    } else {
+      const own = this.pascalRoutineAround(inherited, scope.routine);
+      if (!own) return;
+      name = own.name;
+      if (own.arity !== null) arity = `/${own.arity}`;
+    }
+    this.unresolvedReferences.push({
+      fromNodeId: callerId,
+      referenceName: `{inherited${arity}@${scope.classQn}}.${name}`,
+      referenceKind: 'calls',
+      line: inherited.startPosition.row + 1,
+      column: inherited.startPosition.column,
+    });
+  }
+
+  /**
+   * The routine a node is written in, for a bare `inherited`: its name as its
+   * header writes it (`TFoo.Bar<T>` → `Bar`) and its parameter count. Where
+   * the tree's routine isn't the one the scope names (`routine`, lowercased;
+   * a broken tree's text decides), that name and no count. Null in an
+   * anonymous method, or outside a routine.
+   */
+  private pascalRoutineAround(node: SyntaxNode, routine: string | null): { name: string; arity: number | null } | null {
+    if (!routine) return null;
+    for (let p = node.parent; p; p = p.parent) {
+      if (p.type === 'lambda') return null;
+      if (p.type !== 'defProc') continue;
+      const header = p.namedChildren.find((c: SyntaxNode) => c.type === 'declProc');
+      let name: SyntaxNode | null = header ? getChildByField(header, 'name') : null;
+      while (name?.type === 'genericDot' || name?.type === 'genericTpl') {
+        name = getChildByField(name, name.type === 'genericDot' ? 'rhs' : 'entity');
+      }
+      const written = name?.type === 'identifier' ? getNodeText(name, this.source) : '';
+      if (written.toLowerCase() !== routine) break;
+      return { name: written, arity: this.pascalRoutineParams(header!).length };
+    }
+    return { name: routine, arity: null };
+  }
+
+  /**
+   * Recursively visit a Pascal block/statement tree for call expressions.
+   * With `declarations`, a declaration in it is visited as a declaration.
+   */
+  private visitPascalBlock(node: SyntaxNode, declarations = false): void {
+    for (const child of node.namedChildren) {
       if (!child) continue;
+      if (declarations && /^(?:decl|defProc$|interface$|implementation$)/.test(child.type)) {
+        this.visitNode(child);
+        continue;
+      }
       // Function-as-value capture (#756): Pascal bodies are walked here, not
       // in visitNode/visitForCallsAndStructure, so the capture hook fires here
       // — assignment RHS is the Delphi event-wiring idiom (`OnFire := Handler`).
       this.maybeCaptureFnRefs(child, child.type);
+      this.declarePascalInline(child);
+      this.learnPascalVariable(child);
       if (child.type === 'exprCall') {
         this.extractPascalCall(child);
         // The walker doesn't descend into a call's arguments — dispatch the
@@ -7478,24 +10570,453 @@ export class TreeSitterExtractor {
         // A STATEMENT-level bare exprDot is a paren-less call (`Obj.Free;`,
         // `TFoo.GetInstance.DoIt;`). Anywhere else (assignment side, condition,
         // expression) a bare exprDot is ambiguous with a field/property access,
-        // so there we only descend for paren'd inner calls.
+        // so there we only read the paren'd calls in its receiver chain
+        // (`X := A(1).B.C` reads `A(1)`); a call right before the read is
+        // named as any call is.
         if (node.type === 'statement') {
-          this.extractPascalParenlessCall(child);
-        } else {
-          for (let j = 0; j < child.namedChildCount; j++) {
-            const grandchild = child.namedChild(j);
-            if (grandchild?.type === 'exprCall') {
-              this.extractPascalCall(grandchild);
-            }
+          // Where the tree has errors, `procedure TFoo.Bar;` may parse as
+          // one: a routine's header calls nothing (#2514).
+          if (!this.isPascalHeaderName(child)) {
+            this.extractPascalParenlessCall(child);
           }
+        } else {
+          const receiver = child.namedChild(0);
+          if (receiver?.type === 'exprCall') this.extractPascalReceiverCall(receiver, false);
+          else this.extractPascalReceiverCalls(receiver);
+          this.extractPascalParenlessName(child, node);
         }
+      } else if (child.type === 'identifier') {
+        this.extractPascalParenlessName(child, node);
+      } else if (child.type === 'inherited') {
+        // `inherited;`, `inherited Run;`, `Result := inherited Value`.
+        this.pushPascalInheritedCall(child);
+      } else if (child.type === 'with') {
+        this.pascalWithDepth++;
+        this.visitPascalBlock(child, declarations);
+        this.pascalWithDepth--;
+      } else if (child.type === 'lambda') {
+        const outer = this.pascalScopes[this.pascalScopes.length - 1];
+        this.pascalScopes.push({
+          locals: this.pascalRoutineLocals(child),
+          classQn: outer?.classQn ?? null,
+          routine: null,
+          startLine: outer?.startLine ?? 0,
+        });
+        this.visitPascalBlock(child, declarations);
+        this.pascalScopes.pop();
       } else {
-        this.visitPascalBlock(child);
+        // A `begin … end` block in it holds statements only, as it always has.
+        this.visitPascalBlock(child, declarations && child.type !== 'block');
       }
     }
   }
+
+  /**
+   * A name written without parentheses where a parameterless routine may be
+   * called (#2514): `Before;`, `Result := FProvider.Value + 1`, `if Ready
+   * then`, `OnGet := Handler`, `GetList.Count`. Recorded as a `references`
+   * ref named `{mode}.Name` or `{mode}.Receiver.Name`, with the routine's
+   * class after an `@` (see resolution/pascal-scope), which links only a
+   * routine the name reaches, or nothing. A null `parent` marks a receiver's
+   * link. Names the routine declares itself and names the class's or unit's
+   * own data takes are left out here; a receiver the routine declares is
+   * written as its declared type (`{read}.:TProvider.Value`), or left out
+   * when it has none.
+   */
+  private extractPascalParenlessName(name: SyntaxNode, parent: SyntaxNode | null): void {
+    const scope = this.pascalScopeAt(name.startPosition.row + 1);
+    if (!scope) return;
+    // Where the tree has errors, a routine's header may parse as statements
+    // (`procedure Foo;`): the name it declares is no call.
+    if (this.isPascalHeaderName(name)) return;
+    const callerId = this.nodeStack[this.nodeStack.length - 1];
+    if (!callerId) return;
+    // Most bare names are the routine's own or the class's data: settled
+    // before what the name's place in the tree says.
+    if (name.type === 'identifier') {
+      const lower = getNodeText(name, this.source).toLowerCase();
+      if (PASCAL_NOT_ROUTINES.has(lower) || this.pascalLocalType(lower, scope.locals) !== undefined) return;
+      if (this.pascalDataNames(scope.classQn).has(lower)) return;
+    }
+    let mode: PascalNameMode | null = parent ? this.pascalNameMode(name, parent) : 'recv';
+    if (!mode) return;
+    // In a `with` body a name may be the `with` object's member, which the
+    // object's type would have to say. Only the method an event is given is
+    // linked there (`OnClick := ButtonClick`), the form's, as it is written.
+    if (this.pascalWithDepth > 0 && (mode !== 'ref' || name.type !== 'identifier')) return;
+    // A value given to an assignment's target carries the target, whose
+    // declared type says whether a method given to it is a method pointer;
+    // the mode its name gives stands where its declaration doesn't (#2550).
+    let target = '';
+    if (parent?.type === 'assignment' && this.pascalWithDepth === 0) {
+      const assigned = this.pascalAssignmentTarget(parent.namedChild(0), scope.locals);
+      if (assigned && 'mode' in assigned) mode = assigned.mode;
+      else if (assigned) target = `=${assigned.target}`;
+    }
+    let path: string[];
+    if (name.type === 'identifier') {
+      path = [getNodeText(name, this.source)];
+    } else {
+      const links = this.pascalIdentifierPath(name);
+      if (!links) return;
+      path = links;
+    }
+    const head = path[0]!;
+    const lower = head.toLowerCase();
+    const local = this.pascalLocalType(lower, scope.locals);
+    // Read for its value, a name Delphi's conventions give to data is never a
+    // routine's: lowercase words are locals, fields and enum values (`clRed`),
+    // where a C library's functions aren't (`mach_absolute_time`), and see
+    // PASCAL_DATA_NAME. A statement on its own runs a routine, and an event is
+    // given one, whatever its name (`btnOKClick`).
+    const read = mode !== 'call' && mode !== 'ref';
+    if (read && PASCAL_DATA_NAME.test(path[path.length - 1]!)) return;
+    if (path.length === 1) {
+      if (PASCAL_NOT_ROUTINES.has(lower) || local !== undefined) return;
+      if (read && /^[a-z][A-Za-z]*$/.test(head)) return;
+      if (this.pascalDataNames(scope.classQn).has(lower)) return;
+    } else if (local !== undefined) {
+      // A local's declared class stands for it; a pointer type (`PNode`),
+      // which no class node declares, can't. A local's member as a receiver
+      // is left out: what it reaches is almost always data.
+      if (local === null || local === PASCAL_ROUTINE_TYPE || mode === 'recv' || /^P[A-Z]/.test(local)) return;
+      path[0] = `:${local}`;
+    } else if (lower !== 'self' && PASCAL_NOT_ROUTINES.has(lower)) {
+      return;
+    }
+    // The routine's class rides along: the reference's own node may be the
+    // file when the implementation matched no declaration.
+    const ref: UnresolvedReference = {
+      fromNodeId: callerId,
+      referenceName: `{${mode}${target}${scope.classQn ? `@${scope.classQn}` : ''}}.${path.join('.')}`,
+      referenceKind: 'references',
+      line: name.startPosition.row + 1,
+      column: name.startPosition.column,
+    };
+    if (path.length === 1 && mode !== 'call') this.pascalReads.push({ ref, scope: scope.classQn ?? '', name: lower });
+    else this.unresolvedReferences.push(ref);
+  }
+
+  /**
+   * A bare name the code assigns to (`Run := 0`) or passes to `Inc`/`Dec` is
+   * a variable, a field or a property wherever the same class's code reads it
+   * (#2514), unless the routine declares it, or it is the function's own name
+   * (its result, in the old style), or a `with` object may hold it.
+   */
+  private learnPascalVariable(node: SyntaxNode): void {
+    if (this.pascalWithDepth > 0) return;
+    let target: SyntaxNode | null = null;
+    if (node.type === 'assignment') {
+      target = node.namedChild(0);
+    } else if (node.type === 'exprCall') {
+      const callee = node.namedChild(0);
+      if (callee?.type === 'identifier' && /^(?:inc|dec)$/i.test(getNodeText(callee, this.source))) {
+        target = node.namedChildren.find((c: SyntaxNode) => c.type === 'exprArgs')?.namedChild(0) ?? null;
+      }
+    }
+    if (target?.type !== 'identifier') return;
+    const scope = this.pascalScopeAt(target.startPosition.row + 1);
+    if (!scope) return;
+    const name = getNodeText(target, this.source).toLowerCase();
+    if (name === scope.routine || this.pascalLocalType(name, scope.locals) !== undefined) return;
+    const key = scope.classQn ?? '';
+    let names = this.pascalAssigned.get(key);
+    if (!names) this.pascalAssigned.set(key, (names = new Set()));
+    names.add(name);
+  }
+
+  /** The bare names read in an expression, less those the file shows are variables of their class. */
+  private flushPascalReads(): void {
+    for (const { ref, scope, name } of this.pascalReads) {
+      if (!this.pascalAssigned.get(scope)?.has(name)) this.unresolvedReferences.push(ref);
+    }
+    this.pascalReads = [];
+  }
+
+  /**
+   * Whether a node is the name a routine's header declares (`TFoo.Bar` in
+   * `procedure TFoo.Bar;`), which a tree with errors may parse as a statement.
+   */
+  private isPascalHeaderName(node: SyntaxNode): boolean {
+    if (!this.tree?.rootNode.hasError) return false;
+    const line = (this.pascalSourceLines ??= this.source.split(/\r?\n/))[node.startPosition.row] ?? '';
+    return /^\s*(?:class\s+)?(?:procedure|function|constructor|destructor|operator)\s+$/i.test(line.slice(0, node.startPosition.column));
+  }
+
+  /**
+   * The declared type of a name the enclosing routines declare (null: none it
+   * can be named by), or undefined when none does. `textLocals` are the
+   * declarations the source text gives a broken tree's routine.
+   */
+  private pascalLocalType(lower: string, textLocals?: Map<string, string | null> | null): string | null | undefined {
+    for (let i = this.pascalScopes.length - 1; i >= 0; i--) {
+      const locals = this.pascalScopes[i]!.locals;
+      if (locals.has(lower)) return locals.get(lower);
+    }
+    return textLocals?.has(lower) ? textLocals.get(lower) : undefined;
+  }
+
+  /**
+   * The class and routine a name at `line` belongs to; null outside any code.
+   * Where the tree has errors, a routine whose header didn't parse is a block
+   * outside any routine, or part of the routine above it, so the source text
+   * says: a header between the tree's routine and the name is the name's,
+   * with the declarations the text gives it.
+   */
+  private pascalScopeAt(line: number): { classQn: string | null; routine: string | null; locals: Map<string, string | null> | null } | null {
+    const scope = this.pascalScopes[this.pascalScopes.length - 1];
+    if (!scope) return null;
+    const own = { classQn: scope.classQn, routine: scope.routine, locals: null };
+    if (!this.tree?.rootNode.hasError) return own;
+    const routines = (this.pascalTextRoutines ??= this.readPascalTextRoutines());
+    let lo = 0;
+    let hi = routines.length - 1;
+    let hit = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (routines[mid]!.line <= line) {
+        hit = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    const text = hit >= 0 ? routines[hit]! : null;
+    // Inside a routine the tree parsed, only a later header overrides it.
+    if (!text || text.line <= scope.startLine || (scope.startLine > 0 && text.routine === null)) return own;
+    return text;
+  }
+
+  /**
+   * Each routine header of the source text (`procedure TFoo.Bar(…)`), with
+   * its class, its name and what it declares before its body — parameters,
+   * `Result`'s type, `var` and `const` sections — and where the unit's own
+   * code resumes: after an `end;` that starts its line, which closes a
+   * routine, and at `initialization` and `finalization`. An indented header
+   * is a routine nested in the one above, whose class it shares, and whose
+   * names it sees. Where the routine it is nested in goes on — a declaration
+   * section or a body indented less than its header — that routine's names
+   * are back, its own section's with them, and the nested routine's are gone
+   * (#2550).
+   */
+  private readPascalTextRoutines(): PascalTextRoutine[] {
+    const lines = (this.pascalSourceLines ??= this.source.split(/\r?\n/));
+    const routines: PascalTextRoutine[] = [];
+    let outer: PascalTextRoutine | null = null;
+    // The outer routine and the routines nested in it the text is in, with
+    // how far their headers are indented and the names each sees, innermost last.
+    let open: Array<{ indent: number; locals: Map<string, string | null> }> = [];
+    for (let i = 0; i < lines.length; i++) {
+      const text = lines[i]!;
+      if (/^(?:end;|\s*(?:initialization|finalization)\b)/i.test(text)) {
+        routines.push({ line: i + 1, classQn: null, routine: null, locals: new Map() });
+        outer = null;
+        open = [];
+        continue;
+      }
+      const m = PASCAL_TEXT_HEADER.exec(text);
+      if (!m) {
+        const section = open.length > 1 ? /^(\s*)(var|const|type|label|resourcestring|threadvar|begin|asm)\b/i.exec(text) : null;
+        if (section && section[1]!.length < open[open.length - 1]!.indent) {
+          while (open.length > 1 && open[open.length - 1]!.indent > section[1]!.length) open.pop();
+          const resumed = open[open.length - 1]!;
+          if (/^(?:var|const)$/i.test(section[2]!)) {
+            resumed.locals = new Map(resumed.locals);
+            this.readPascalTextDeclarations(lines, i, text.slice(section[0].length), resumed.locals);
+          }
+          routines.push({ line: i + 1, classQn: outer!.classQn, routine: outer!.routine, locals: resumed.locals });
+        }
+        continue;
+      }
+      const indent = m[1]!.length;
+      const nested: boolean = indent > 0 && outer !== null;
+      const parts = m[2]!.replace(/<[^>]*>/g, '').split('.');
+      const routine = parts.pop()!.toLowerCase();
+      // A sibling's names, or a deeper routine's, are no longer seen.
+      while (nested && open.length > 1 && open[open.length - 1]!.indent >= indent) open.pop();
+      const locals: Map<string, string | null> = new Map(nested ? open[open.length - 1]!.locals : []);
+      const result = /^\s*(?:\([^)]*\))?\s*:\s*([A-Za-z_][\w.]*)/.exec(
+        this.readPascalTextDeclarations(lines, i, text.slice(m.index + m[0].length), locals));
+      locals.set('result', result ? result[1]!.split('.').pop()! : null);
+      if (nested) {
+        // The outer routine's body follows its nested ones: it keeps the
+        // outer routine's class and name.
+        routines.push({ line: i + 1, classQn: outer!.classQn, routine: outer!.routine, locals });
+        open.push({ indent, locals });
+      } else {
+        outer = { line: i + 1, classQn: parts.length > 0 ? parts.join('::') : null, routine, locals };
+        routines.push(outer);
+        open = [{ indent, locals }];
+      }
+    }
+    return routines;
+  }
+
+  /**
+   * The declarations the source text makes from line `from` on, `text` its
+   * part not yet read, up to a body or the next routine header, added to
+   * `locals` (see readPascalTextRoutines). Returns the text read, its
+   * comments blanked.
+   */
+  private readPascalTextDeclarations(lines: string[], from: number, text: string, locals: Map<string, string | null>): string {
+    let decl = text;
+    for (let j = from + 1; j < lines.length && j <= from + 200 && !/^\s*(?:begin|asm)\b/i.test(lines[j]!) && !PASCAL_TEXT_HEADER.test(lines[j]!); j++) {
+      decl += '\n' + lines[j];
+    }
+    decl = decl.replace(/\{[^}]*\}|\(\*[\s\S]*?\*\)|\/\/[^\n]*/g, ' ');
+    for (const d of decl.matchAll(/([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*:(?!=)\s*([A-Za-z_][\w.]*)?/g)) {
+      // A routine type written out (`procedure of object`, `reference to …`).
+      const type = !d[2] ? null : /^(?:procedure|function|reference)$/i.test(d[2]) ? PASCAL_ROUTINE_TYPE : d[2].split('.').pop()!;
+      for (const name of d[1]!.split(',')) locals.set(name.trim().toLowerCase(), type);
+    }
+    return decl;
+  }
+
+  /**
+   * How a name in `parent` may run a parameterless routine: `call` as a
+   * statement of its own, `read` for its value in an expression or an
+   * argument, `ref` as the method an event is given, `recv` as what is
+   * indexed; null where it can't (an assignment's target, a case label, a
+   * set literal, a type).
+   */
+  private pascalNameMode(name: SyntaxNode, parent: SyntaxNode): PascalNameMode | null {
+    const is = (field: string): boolean => parent.childForFieldName(field)?.id === name.id;
+    switch (parent.type) {
+      case 'statement':
+        return parent.namedChildCount === 1 && name.type === 'identifier' ? 'call' : null;
+      case 'exprSubscript':
+        return parent.namedChild(0)?.id === name.id ? 'recv' : null;
+      case 'assignment': {
+        const target = parent.namedChild(0);
+        if (!target || target.id === name.id) return null;
+        const last = target.type === 'exprDot'
+          ? target.namedChildren.filter((c: SyntaxNode) => c.type === 'identifier').pop()
+          : target;
+        return last && /^F?On[A-Z]/.test(getNodeText(last, this.source)) ? 'ref' : 'read';
+      }
+      case 'exprArgs':
+        return parent.parent?.type === 'exprCall' || parent.parent?.type === 'exprSubscript' || parent.parent?.type === 'inherited' ? 'read' : null;
+      case 'exprBinary': {
+        const op = parent.namedChildren.find((c: SyntaxNode) => c.id !== name.id && /^k[A-Z]/.test(c.type));
+        return op && (op.type === 'kIs' || op.type === 'kAs') && parent.namedChild(0)?.id !== name.id ? null : 'read';
+      }
+      case 'exprUnary':
+        // `@Obj.Method` takes a method's address, a method pointer whatever it
+        // is given to (#2550); `@Handler` is a function value (#756).
+        if (parent.child(0)?.type === 'kAt') return name.type === 'exprDot' ? 'ref' : null;
+        return 'read';
+      case 'if':
+      case 'ifElse':
+      case 'while':
+      case 'repeat':
+        return is('condition') ? 'read' : null;
+      case 'case':
+        return 'read';
+      case 'foreach':
+        return is('iterable') ? 'read' : null;
+      case 'for':
+        return is('end') ? 'read' : null;
+      case 'exprParens':
+        return 'read';
+      default:
+        return null;
+    }
+  }
+
+  /**
+   * An assignment's target, for what a method given to it is (#2550): its
+   * name or dotted name (`Callback`, `FEvents.OnGet`, `Self.OnGet`), which
+   * resolution looks up, a local written as its declared type (`:TGet`); the
+   * mode itself for a local declared with a routine type written out (`ref`)
+   * or with a type no name stands for (`read`, an array or a set); null when
+   * the target is no name (`Items[0]`, `TFoo(X).OnGet`).
+   */
+  private pascalAssignmentTarget(
+    target: SyntaxNode | null,
+    textLocals: Map<string, string | null> | null,
+  ): { target: string } | { mode: PascalNameMode } | null {
+    const links = target?.type === 'identifier'
+      ? [getNodeText(target, this.source)]
+      : target?.type === 'exprDot' ? this.pascalIdentifierPath(target) : null;
+    if (!links) return null;
+    const local = this.pascalLocalType(links[0]!.toLowerCase(), textLocals);
+    if (local !== undefined) {
+      if (links.length === 1 && (local === null || local === PASCAL_ROUTINE_TYPE)) return { mode: local ? 'ref' : 'read' };
+      if (local === null || local === PASCAL_ROUTINE_TYPE) return null;
+      links[0] = `:${local}`;
+    }
+    return { target: links.join('.') };
+  }
+
+  /** The identifiers of a plain dotted name (`FProvider.Value`, `Self.A.B`), or null. */
+  private pascalIdentifierPath(dot: SyntaxNode): string[] | null {
+    const links: string[] = [];
+    let n: SyntaxNode | null = dot;
+    while (n?.type === 'exprDot') {
+      const last = n.namedChild(n.namedChildCount - 1);
+      if (last?.type !== 'identifier') return null;
+      links.unshift(getNodeText(last, this.source));
+      n = n.namedChild(0);
+    }
+    if (n?.type !== 'identifier') return null;
+    links.unshift(getNodeText(n, this.source));
+    return links;
+  }
+
+  /**
+   * The names data takes for a routine of class `classQn`, lowercased: the
+   * class's fields, properties and constants, and the unit's variables and
+   * constants. A bare name among them reads that data.
+   */
+  private pascalDataNames(classQn: string | null): Set<string> {
+    const key = classQn ?? '';
+    let names = this.pascalDataNameSets.get(key);
+    if (names) return names;
+    names = new Set();
+    const prefix = classQn ? `${classQn.toLowerCase()}::` : null;
+    for (const n of this.nodes) {
+      if (n.kind === 'enum_member') {
+        names.add(n.name.toLowerCase()); // enum values are visible unqualified
+        continue;
+      }
+      if (n.kind !== 'field' && n.kind !== 'property' && n.kind !== 'constant' && n.kind !== 'variable') continue;
+      const qn = n.qualifiedName.replace(/<[^>]*>/g, '').toLowerCase();
+      const own = prefix !== null && qn.startsWith(prefix) && qn.indexOf('::', prefix.length) < 0;
+      if (own || !qn.includes('::')) names.add(n.name.toLowerCase());
+    }
+    this.pascalDataNameSets.set(key, names);
+    return names;
+  }
 }
 
+
+/** A parse that ran past its budget (parseWithinBudget), recorded as the file's parse timing out. */
+class ParseTimeoutError extends Error {
+  constructor(budgetMs: number) {
+    super(parseTimeoutMessage(budgetMs));
+  }
+}
+
+/**
+ * Extract a source with one language's grammar: by the native kernel where it
+ * takes the language (docs/design/rust-kernel-migration-plan.md), gated per
+ * language and null when not routed or available or on a kernel error, and
+ * by the wasm TreeSitterExtractor otherwise, the fallback either way.
+ */
+function extractWithGrammar(filePath: string, source: string, language: Language): ExtractionResult {
+  const kernelResult = tryKernelExtract(filePath, source, language);
+  if (kernelResult) return kernelResult;
+  // A kernel-deferred file already paid the (offset-preserving) preParse
+  // at the route point — reuse those bytes instead of blanking again.
+  const deferredPre = takeDeferredPreParse(filePath, source, language);
+  const extractor = new TreeSitterExtractor(
+    filePath,
+    deferredPre ?? source,
+    language,
+    deferredPre != null ? { sourceIsPreParsed: true, sourceAsWritten: source } : undefined
+  );
+  return extractor.extract();
+}
 
 /**
  * Extract nodes and edges from source code.
@@ -7564,28 +11085,25 @@ export function extractFromSource(
     const extractor = new DfmExtractor(filePath, source);
     result = extractor.extract();
   } else {
-    // Native-kernel route (docs/design/rust-kernel-migration-plan.md): gated
-    // per language, null when not routed/available or on a kernel error —
-    // the wasm TreeSitterExtractor below stays the fallback either way.
-    const kernelResult = tryKernelExtract(filePath, source, detectedLanguage);
-    if (kernelResult) {
-      result = kernelResult;
-    } else {
-      // A kernel-deferred file already paid the (offset-preserving) preParse
-      // at the route point — reuse those bytes instead of blanking again.
-      const deferredPre = takeDeferredPreParse(filePath, source, detectedLanguage);
-      const extractor = new TreeSitterExtractor(
-        filePath,
-        deferredPre ?? source,
-        detectedLanguage,
-        { sourceIsPreParsed: deferredPre != null }
-      );
-      result = extractor.extract();
+    // An Objective-C++ file's C++ is read with the C++ grammar and the rest
+    // with the Objective-C one (objcpp-extractor.ts); null when it has no C++
+    // in it, and it is read as Objective-C alone, like a `.m` file.
+    const objcpp =
+      detectedLanguage === 'objc' && fileExtension === '.mm' && isGrammarLoaded('cpp')
+        ? extractObjcpp(filePath, source, (text, language) => extractWithGrammar(filePath, text, language))
+        : null;
+    result = objcpp ?? extractWithGrammar(filePath, source, detectedLanguage);
+    // C++ methods the file's own macros define, read from the original source
+    // after either extractor so both mint them (cpp-macro-methods.ts).
+    if (detectedLanguage === 'cpp') {
+      const preParse = EXTRACTORS.cpp?.preParse;
+      appendCppMacroMethods(result, filePath, source, (text) => (preParse ? preParse(text, filePath) : text));
     }
   }
 
   // Framework-specific extraction (routes, middleware, etc.)
   if (frameworkNames && frameworkNames.length > 0) {
+    const { getAllFrameworkResolvers, getApplicableFrameworks } = frameworks();
     const allResolvers = getAllFrameworkResolvers();
     const applicable = getApplicableFrameworks(
       allResolvers.filter((r) => frameworkNames.includes(r.name)),
@@ -7595,8 +11113,8 @@ export function extractFromSource(
       if (!fw.extract) continue;
       try {
         const fwResult = fw.extract(filePath, source);
-        result.nodes.push(...fwResult.nodes);
-        result.unresolvedReferences.push(...fwResult.references);
+        pushAll(result.nodes, fwResult.nodes);
+        pushAll(result.unresolvedReferences, fwResult.references);
       } catch (err) {
         result.errors.push({
           message: `Framework extractor '${fw.name}' failed: ${

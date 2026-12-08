@@ -133,10 +133,12 @@ export class SynthesisStage {
       if (this.scope) {
         this.db.exec(`DELETE FROM main.synthesis_inputs
           WHERE file_path IN (SELECT file_path FROM temp.synthesis_scope_files);
-          INSERT OR IGNORE INTO main.synthesis_inputs SELECT * FROM temp.synthesis_inputs`);
+          INSERT OR IGNORE INTO main.synthesis_inputs (file_path)
+          SELECT file_path FROM temp.synthesis_inputs WHERE file_path IN (SELECT path FROM main.files)`);
       } else {
         this.db.exec(`DELETE FROM main.synthesis_inputs;
-          INSERT INTO main.synthesis_inputs SELECT * FROM temp.synthesis_inputs`);
+          INSERT INTO main.synthesis_inputs (file_path)
+          SELECT file_path FROM temp.synthesis_inputs WHERE file_path IN (SELECT path FROM main.files)`);
       }
       this.db.exec('COMMIT');
     } catch (error) {

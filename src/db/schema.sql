@@ -100,6 +100,21 @@ CREATE TABLE IF NOT EXISTS unresolved_refs (
     FOREIGN KEY (from_node_id) REFERENCES nodes(id) ON DELETE CASCADE
 );
 
+-- Object members: the members of a named object literal that have no node of
+-- their own, by name (#3408). One row for each declaration that lists any, in
+-- the two strings search/object-member-names.ts describes; `owner` is that
+-- declaration's node, and the row goes when the node does. A node for each
+-- member was measured at seventeen times the index on a project of settings
+-- files, and this is thirty bytes a member where that is a thousand.
+-- Migration v17 adds it to existing databases, empty until the next full index.
+CREATE TABLE IF NOT EXISTS object_members (
+    id INTEGER PRIMARY KEY,
+    owner TEXT NOT NULL UNIQUE,
+    lines TEXT NOT NULL,
+    names TEXT NOT NULL,
+    FOREIGN KEY (owner) REFERENCES nodes(id) ON DELETE CASCADE
+);
+
 -- =============================================================================
 -- Indexes for Query Performance
 -- =============================================================================
@@ -122,6 +137,27 @@ CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(
     content='nodes',
     content_rowid='rowid'
 );
+
+-- The words of the listed member names (object_members). Which rows hold a
+-- word is all that is asked of it: the names of a row are then read for the
+-- member, so no positions and no sizes are kept. A row is inserted and deleted,
+-- never updated; the delete also runs when the owner's node is deleted or
+-- replaced (the foreign key's cascade fires it).
+CREATE VIRTUAL TABLE IF NOT EXISTS object_members_fts USING fts5(
+    names,
+    content='object_members',
+    content_rowid='id',
+    detail=none,
+    columnsize=0
+);
+
+CREATE TRIGGER IF NOT EXISTS object_members_ai AFTER INSERT ON object_members BEGIN
+    INSERT INTO object_members_fts(rowid, names) VALUES (NEW.id, NEW.names);
+END;
+
+CREATE TRIGGER IF NOT EXISTS object_members_ad AFTER DELETE ON object_members BEGIN
+    INSERT INTO object_members_fts(object_members_fts, rowid, names) VALUES ('delete', OLD.id, OLD.names);
+END;
 
 -- Triggers to keep FTS index in sync
 CREATE TRIGGER IF NOT EXISTS nodes_ai AFTER INSERT ON nodes BEGIN
@@ -158,8 +194,9 @@ END;
 -- materialized on the node write path.
 -- Deletions leave orphan rows ON PURPOSE: rows are PROPOSALS, always
 -- re-verified against nodes before being surfaced (CodeGraph.getSegmentMatches),
--- and a full index clears the table at its start. Populated lazily on old
--- databases (empty until the next index/sync heals it).
+-- and a full index prunes them once it completes (a fresh one starts the table
+-- empty). Populated lazily on old databases (empty until the next index/sync
+-- heals it).
 CREATE TABLE IF NOT EXISTS name_segment_vocab (
     segment TEXT NOT NULL,
     name TEXT NOT NULL,
@@ -207,6 +244,21 @@ CREATE INDEX IF NOT EXISTS idx_unresolved_from_name ON unresolved_refs(from_node
 -- tree instead of remaining in a 350k+ row status index.
 CREATE INDEX IF NOT EXISTS idx_unresolved_pending ON unresolved_refs(id) WHERE status = 'pending';
 CREATE INDEX IF NOT EXISTS idx_unresolved_failed_tail ON unresolved_refs(name_tail) WHERE status = 'failed';
+-- Sync's failed-import retry looks failed imports up by tail and by whole
+-- name. The leading reference_kind is what makes the planner pick these over
+-- idx_unresolved_failed_tail / idx_unresolved_name, whose per-key averages
+-- hide how many failed calls a common tail (`index`, `types`) has.
+CREATE INDEX IF NOT EXISTS idx_unresolved_failed_import_tail ON unresolved_refs(reference_kind, name_tail) WHERE status = 'failed' AND reference_kind = 'imports';
+CREATE INDEX IF NOT EXISTS idx_unresolved_failed_import_name ON unresolved_refs(reference_kind, reference_name) WHERE status = 'failed' AND reference_kind = 'imports';
+-- A failed ref through an import binding is parked under its module
+-- (`module:tag`) and looked up by its whole name as well. The leading status
+-- is the equality term that keeps the planner on this small index.
+CREATE INDEX IF NOT EXISTS idx_unresolved_failed_module_name ON unresolved_refs(status, reference_name) WHERE status = 'failed' AND name_tail GLOB 'module:*';
+-- A member reference through an import binding (`store.get`) is parked under
+-- its module too, and still looked up by its member: the tail its name gives,
+-- what follows its last dot. Spell the expression exactly as MEMBER_TAIL_SQL
+-- (reference-tail.ts) does, or SQLite will not use this index.
+CREATE INDEX IF NOT EXISTS idx_unresolved_failed_module_member ON unresolved_refs(status, substr(reference_name, length(rtrim(reference_name, replace(reference_name, '.', ''))) + 1)) WHERE status = 'failed' AND name_tail GLOB 'module:*';
 -- Sync's third-file wiring lookup must not scan every synthesized edge.
 -- CASE short-circuits malformed metadata; keep these expressions identical
 -- in migrations and synthesis queries so SQLite can use the partial index.

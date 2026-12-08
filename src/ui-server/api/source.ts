@@ -47,7 +47,7 @@ import { ApiError, badRequest, intParam, notFound, textParam } from './respond';
  * Largest file we will read to answer a source request.
  *
  * The whole file has to be read to hash it, so this bounds the work one request
- * can cause. Well above the 1 MB ceiling extraction itself applies, so anything
+ * can cause. Above the 4 MB ceiling extraction itself applies, so anything
  * actually in the index is comfortably inside it.
  */
 export const MAX_SOURCE_BYTES = 8 * 1024 * 1024;
@@ -114,7 +114,9 @@ export function resolveRequestedFile(
   requested: string
 ): { record: FileRecord; storedPath: string; absolute: string } {
   const posix = toRequestPath(requested);
-  // Refusals happen here, ahead of everything.
+  // Refusals happen here, ahead of everything. The read and the index lookup
+  // below use the same string, so a `%` in a file's name means the same file
+  // to both (#2009).
   const absolute = resolveProjectFile(projectRoot, posix);
 
   const found = findIndexedFile(cg, posix);

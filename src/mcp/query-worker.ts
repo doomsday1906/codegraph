@@ -24,6 +24,7 @@
 import { parentPort, workerData } from 'worker_threads';
 import type CodeGraph from '../index';
 import type { ToolResult } from './tools';
+import { collectBeforeExit } from '../worker-teardown';
 
 interface WorkerInit {
   root: string | null;
@@ -34,6 +35,16 @@ interface CallMessage {
   id: number;
   toolName: string;
   args: Record<string, unknown>;
+}
+
+/** The pool retiring this idle worker: close everything and exit. */
+interface CloseMessage {
+  type: 'close';
+}
+
+/** The pool keeping this idle worker: give back what it can, and say what is left. */
+interface TrimMessage {
+  type: 'trim';
 }
 
 // Mirror the engine's lazy-require of the heavy CodeGraph + tools chain. This
@@ -60,7 +71,18 @@ if (parentPort) {
   // against its crash budget (→ fall back to in-process) without hanging.
   port.postMessage({ type: 'ready', ok: initError === null, error: initError });
 
-  port.on('message', (msg: CallMessage) => {
+  port.on('message', (msg: CallMessage | CloseMessage | TrimMessage) => {
+    if (msg?.type === 'close') {
+      // No GC marking in flight when the thread ends (worker-teardown.ts).
+      collectBeforeExit();
+      process.exit(0);
+    }
+    if (msg?.type === 'trim') {
+      // This thread's own heap and buffers: `rss` is the whole process's.
+      const { heapUsed, external } = process.memoryUsage();
+      port.postMessage({ type: 'trimmed', heldBytes: heapUsed + external });
+      return;
+    }
     if (!msg || msg.type !== 'call') return;
     void serve(msg);
   });
@@ -86,6 +108,11 @@ if (parentPort) {
     try {
       cg = root ? loadCodeGraph().openSync(root, { readOnly: true }) : null;
       handler = new (loadToolHandler())(cg);
+      handler.setProjectLifecycle({
+        open: (projectRoot) => loadCodeGraph().openSync(projectRoot, { readOnly: true }),
+        activate: async () => {},
+        release: project => { project.close(); },
+      });
       // executeReadTool already classifies NotIndexed/PathRefusal/internal errors
       // into a ToolResult and never throws — the catch is belt-and-suspenders.
       result = await handler.executeReadTool(msg.toolName, msg.args);

@@ -1,7 +1,7 @@
 # AgentWorkspace CodeGraph
 
 Maintained branch: `agentworkspace` at `doomsday1906/codegraph`.
-`upstream` is `colbymchenry/codegraph`; the starting point is release v1.6.2.
+`upstream` is `colbymchenry/codegraph`; this branch is based on release v1.6.7 (`1dd70eb2f9987e2110f8962557f467f6107a94ae`).
 
 This is Andrew's Linux/WSL source checkout. The installed command is
 `~/.local/bin/codegraph`; immutable runtimes live under
@@ -13,8 +13,8 @@ checking that no live processes need its files. Keep project `.codegraph/` data.
 The source keeps WAL bulk indexing safe with retained readers, supports a shared
 `maxSourceFileSizeBytes` in each project's `codegraph.json`, and recovers old size
 exclusions and incoming callers during sync. Our default stays at 2 MiB to preserve
-already-indexed large files in existing worktrees; upstream can keep its 1 MiB
-default when taking the configurable limit.
+already-indexed large files in existing worktrees and bound index and resolver
+reads. Upstream v1.6.7 defaults to 4 MiB.
 AgentWorkspace also commits an explicit 2 MiB project setting.
 CLI/MCP status and explore responses expose remaining size exclusions.
 `__tests__/source-indexing.test.ts` exercises these through normal `npm test`
@@ -51,6 +51,19 @@ tag into `agentworkspace`, resolve any conflicts while retaining the fixes, run
 the affected tests, review the diff, commit and push. Then use `codegraph upgrade`.
 A failed fetch, merge, build or regression check leaves the installed release
 active. Source changes that fail checks remain available for repair in Git.
+
+v1.6.7 discovers JavaScript and TypeScript fields when it reads the source.
+Use `codegraph index <project>` once for an existing project when you need
+those results. The upgrade itself does not re-index projects. Before a
+re-index, let active clients finish and check `codegraph daemon` for that
+project. An older daemon with active sessions retains its writer lock. New
+sessions can read the existing index and retry when that daemon exits.
+
+After activation, compare `codegraph upgrade --check` with the reviewed SHA
+and run `codegraph --version`. Use an owned project to check a re-index and
+query through the launcher. An earlier runtime remains under `releases/`;
+rolling it back also changes which version new processes start, so leave
+indexes rebuilt with v1.6.7 alone until their readers are compatible.
 
 ## Commits and contributions
 

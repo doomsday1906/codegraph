@@ -671,7 +671,12 @@ function definitionSource(
   if (end - start <= 2) {
     const from = Math.max(1, start - 2);
     const to = Math.min(lines.length, end + 2);
-    return { text: numbered(from, to), note: null, cut: false, shownFrom: from, shownTo: to };
+    // Context is optional. A generated header or a long comment on an
+    // adjacent line must not use the budget before the definition is shown.
+    const withContext = numbered(from, to);
+    if (withContext.length <= budget) {
+      return { text: withContext, note: null, cut: false, shownFrom: from, shownTo: to };
+    }
   }
   const whole = numbered(start, end);
   if (whole.length <= budget) return { text: whole, note: null, cut: false, shownFrom: start, shownTo: end };

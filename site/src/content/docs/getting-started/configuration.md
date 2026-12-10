@@ -19,7 +19,7 @@ The defaults apply uniformly, so committing a dependency or build directory does
 
 ## Excluding a tracked directory
 
-`.gitignore` only affects files git **doesn't already track** — it can't drop a directory you've committed. So a vendored theme, SDK, or asset bundle that's checked into the repo (say a Metronic admin theme under `static/`, with hundreds of `.js` files) can't be excluded that way. For those, list them under `exclude` in `codegraph.json`:
+Git continues tracking a committed file when it matches an ignore rule. CodeGraph applies root and nested `.gitignore` rules to its own index, including tracked paths. To keep a committed vendor directory out of CodeGraph without changing Git rules, list it under `exclude` in `codegraph.json`:
 
 ```json
 {
@@ -27,7 +27,7 @@ The defaults apply uniformly, so committing a dependency or build directory does
 }
 ```
 
-Each entry is a gitignore-style pattern, matched against project-root-relative paths, and honored everywhere CodeGraph looks at files — the full index, incremental `sync`, and file-watching. It applies even to tracked files (that's the whole point) and takes precedence over everything else, so it's the right tool for a large committed dependency that bloats the graph but isn't really your code. (This is the opposite of [`includeIgnored`](#indexing-nested-git-repositories), which pulls gitignored directories back *in*.)
+Each entry is a gitignore-style pattern matched against project-root-relative paths. The full index, incremental sync, and file watcher honor these rules. They take precedence over other scope rules and apply inside embedded repositories. Use [`includeIgnored`](#indexing-nested-git-repositories) to opt an ignored embedded repository into indexing.
 
 Re-index (`codegraph index`) after adding or changing `exclude`.
 

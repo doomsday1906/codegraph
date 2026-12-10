@@ -46,8 +46,8 @@ export interface ProjectConfig {
    */
   includeIgnored?: string[];
   /**
-   * Gitignore-style patterns for paths to keep OUT of the index — even when
-   * they are git-TRACKED, which `.gitignore` cannot do (#999). The escape hatch
+   * Gitignore-style patterns for paths to keep OUT of the index independently
+   * of Git's ignore rules (#999). The escape hatch
    * for a committed vendor/theme/SDK directory (e.g. a checked-in Metronic theme
    * under `static/`) that bloats the graph and slows indexing but isn't really
    * your code. Matched against project-root-relative paths, so a directory like

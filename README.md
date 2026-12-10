@@ -687,11 +687,11 @@ add a negation — `!vendor/`. The defaults apply uniformly, so committing a
 dependency or build directory doesn't force it into the graph; the `.gitignore`
 negation is the explicit opt-in.
 
-`.gitignore` can't drop a directory you've **committed**, though. For a vendored
-theme or SDK that's checked into the repo (e.g. a Metronic theme under
-`static/`), list it under `exclude` in `codegraph.json` — gitignore-style
-patterns, matched against repo-root-relative paths, honored on index, sync, and
-watch:
+Git continues tracking files that match an ignore rule. CodeGraph applies
+root and nested `.gitignore` rules to its index, including tracked files. To
+exclude a checked-in theme or SDK from CodeGraph without changing Git rules,
+list it under `exclude` in `codegraph.json` using patterns relative to the
+project root. The full index, incremental sync, and file watcher use this list:
 
 ```json
 {

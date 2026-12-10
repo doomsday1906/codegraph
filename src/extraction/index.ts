@@ -791,42 +791,55 @@ function readGitExcludeExtraPatterns(rootDir: string): string {
   return chunks.join('\n');
 }
 
+interface GitIgnoredPaths {
+  files: Set<string>;
+  directories: Set<string>;
+}
+
 /**
- * Directories `git ls-files -o -i --exclude-standard --directory` reports as
- * ignored-untracked, relative to `rootDir` (git prints paths relative to its
- * cwd, also when `rootDir` is a subfolder of the repo) and trailing-slashed.
- * Seeded into {@link ScopeIgnore} so nested `.gitignore` effects (and any
- * exclude-standard rule the flat matcher might miss) prune the watcher the
- * same way the indexer skips them (#1728). Each one is a path, not a pattern:
- * see {@link ScopeIgnore}.
+ * Git evaluates ignore rules at every depth. Include cached paths so a
+ * tracked file matches nested rules just as it matches root rules in CodeGraph.
+ * Git returns literal paths relative to the scan root, with a trailing slash
+ * only for directory entries.
  */
-function listGitIgnoredDirectories(rootDir: string, sink?: string[]): string[] {
+function listGitIgnoredPaths(rootDir: string, sink?: string[]): GitIgnoredPaths {
+  const paths: GitIgnoredPaths = { files: new Set(), directories: new Set() };
   try {
     const out = execFileSync(
       'git',
-      ['-C', rootDir, 'ls-files', '-z', '-o', '-i', '--exclude-standard', '--directory'],
+      ['-C', rootDir, 'ls-files', '-z', '-c', '-o', '-i', '--exclude-standard', '--directory'],
       {
         encoding: 'utf8',
         timeout: 60_000,
         maxBuffer: 50 * 1024 * 1024,
         stdio: ['ignore', 'pipe', 'ignore'],
         windowsHide: true,
+        env: readOnlyGitEnv(),
       },
     );
-    const dirs: string[] = [];
     for (const raw of out.split('\0')) {
+      if (!raw) continue;
       // `./` is git's "this whole directory" for a root that is itself ignored
       // (#936); the root's own files stay in scope.
       if (isWholeCwdEntry(raw)) continue;
       const entry = normalizePath(raw);
-      dirs.push(entry.endsWith('/') ? entry : `${entry}/`);
-      // As git gave it: a folder with its trailing slash, a file without.
+      if (entry.endsWith('/')) paths.directories.add(entry);
+      else paths.files.add(entry);
       sink?.push(entry);
     }
-    return dirs;
   } catch {
-    return [];
+    // The flat matcher still covers the root's explicit scope rules.
   }
+  return paths;
+}
+
+function matchesGitIgnoredPath(paths: GitIgnoredPaths, rel: string): boolean {
+  if (paths.files.has(rel)) return true;
+  if (paths.directories.size === 0) return false;
+  for (let slash = rel.indexOf('/'); slash !== -1; slash = rel.indexOf('/', slash + 1)) {
+    if (paths.directories.has(rel.slice(0, slash + 1))) return true;
+  }
+  return false;
 }
 
 /**
@@ -881,8 +894,7 @@ function loadIncludeIgnoredMatcher(rootDir: string): Ignore | null {
 
 /**
  * Matcher for the project's `codegraph.json` `exclude` patterns — paths to keep
- * OUT of the index even when git-tracked, which `.gitignore` cannot do (#999).
- * The escape hatch for a committed vendor/theme/SDK directory. Returns `null`
+ * OUT of the index independently of Git's rules (#999). Returns `null`
  * when nothing is excluded (the zero-config default → no overhead). Matched
  * against project-root-relative paths, so it applies uniformly across the whole
  * workspace, including inside embedded repos (excluding `static/` means gone
@@ -1315,11 +1327,11 @@ export function preloadLanguagesForFiles(
 }
 
 export class ScopeIgnore {
-  private embedded: Array<{ root: string; matcher: Ignore }>;
+  private embedded: Array<{ root: string; matcher: Ignore; gitIgnored: GitIgnoredPaths }>;
   private defaults: Ignore = defaultsOnlyIgnore();
   constructor(
     private rootMatcher: Ignore,
-    embedded: Array<{ root: string; matcher: Ignore }>,
+    embedded: Array<{ root: string; matcher: Ignore; gitIgnored: GitIgnoredPaths }>,
     /**
      * Project `codegraph.json` `exclude` patterns (#999), matched against the
      * full root-relative path. Wins over everything else — an explicit user
@@ -1338,14 +1350,10 @@ export class ScopeIgnore {
     private include: Ignore | null = null,
     private includeRoots: string[] = [],
     /**
-     * The directories `git ls-files --exclude-standard` reports as ignored
-     * (see listGitIgnoredDirectories): root-relative, trailing-slashed paths.
-     * Each names one directory and is matched as a literal path prefix, never
-     * as a gitignore pattern. As a pattern, `src/` matched every `src/` below
-     * the root too, hiding a whole Maven monorepo's sources (#2849), and a
-     * folder named `[draft]` or `a[b` read as a glob (or did not compile).
+     * Match reported files exactly and directories by literal path prefix.
+     * Treating these entries as patterns hid unrelated source trees (#2849).
      */
-    private gitIgnoredDirs: ReadonlySet<string> = new Set(),
+    private gitIgnored: GitIgnoredPaths = { files: new Set(), directories: new Set() },
     /**
      * Set for the matchers that judge one path at a time (the watcher, a
      * scoped sync): asks the folders above a path whether one of them is a
@@ -1367,19 +1375,9 @@ export class ScopeIgnore {
     this.linkedWorktrees?.forget();
   }
 
-  /** True when `rel` is one of {@link gitIgnoredDirs} or lies inside one. */
-  private inGitIgnoredDir(rel: string): boolean {
-    if (this.gitIgnoredDirs.size === 0) return false;
-    for (let slash = rel.indexOf('/'); slash !== -1; slash = rel.indexOf('/', slash + 1)) {
-      if (this.gitIgnoredDirs.has(rel.slice(0, slash + 1))) return true;
-    }
-    return false;
-  }
-
   ignores(rel: string): boolean {
     // User `exclude` (#999) is checked first and against the full root-relative
-    // path: it must drop git-TRACKED paths (which `.gitignore` can't) and apply
-    // everywhere, including ancestors of embedded repos.
+    // path: it applies to tracked files and across embedded-repo boundaries.
     if (this.exclude && this.exclude.ignores(rel)) return true;
     // User `include`: force first-party source in despite `.gitignore`. Never
     // resurfaces a built-in default-ignored dir (node_modules/dist/…), so an
@@ -1402,21 +1400,21 @@ export class ScopeIgnore {
 
   /** The embedded repos' own rules, then the root's: everything `ignores` decides without touching the disk. */
   private ignoredByRules(rel: string): boolean {
-    for (const { root, matcher } of this.embedded) {
+    for (const { root, matcher, gitIgnored } of this.embedded) {
       if (rel.startsWith(root)) {
         const inner = rel.slice(root.length);
         if (inner === '') return false;
         // Built-in defaults apply to the FULL path uniformly (#407) — an
         // embedded repo inside node_modules (an npm git-dependency) must stay
         // excluded even though its own rules wouldn't ignore its files.
-        return this.defaults.ignores(rel) || matcher.ignores(inner);
+        return this.defaults.ignores(rel) || matcher.ignores(inner) || matchesGitIgnoredPath(gitIgnored, inner);
       }
     }
     // Never prune a directory that leads to an embedded repo.
     if (rel.endsWith('/') && this.embedded.some(({ root }) => root.startsWith(rel))) {
       return false;
     }
-    return this.rootMatcher.ignores(rel) || this.inGitIgnoredDir(rel);
+    return this.rootMatcher.ignores(rel) || matchesGitIgnoredPath(this.gitIgnored, rel);
   }
 }
 
@@ -1434,16 +1432,18 @@ export function buildScopeIgnore(rootDir: string, embeddedRoots?: Iterable<strin
   const roots = embeddedRoots ? [...embeddedRoots] : discoverEmbeddedRepoRoots(rootDir);
   const include = loadIncludeMatcher(rootDir);
   // The root matcher has defaults + root `.gitignore` + info/exclude +
-  // core.excludesFile. The ignored-untracked directories git reports join
-  // them, so nested `.gitignore` effects prune the watcher identically to the
-  // indexer (#1728) — as literal paths, not patterns (#2849).
+  // core.excludesFile. Git supplies nested exclusions to both the watcher and
+  // the indexer. Each embedded repo keeps its own ignore boundary (#514).
   return new ScopeIgnore(
     buildDefaultIgnore(rootDir),
-    roots.map((root) => ({ root, matcher: buildDefaultIgnore(path.join(rootDir, root)) })),
+    roots.map((root) => {
+      const repoDir = path.join(rootDir, root);
+      return { root, matcher: buildDefaultIgnore(repoDir), gitIgnored: listGitIgnoredPaths(repoDir) };
+    }),
     loadExcludeMatcher(rootDir),
     include,
     include ? includeStaticRoots(loadIncludePatterns(rootDir)) : [],
-    new Set(listGitIgnoredDirectories(rootDir, ignoredEntries)),
+    listGitIgnoredPaths(rootDir, ignoredEntries),
     // The scanner hands in the embedded roots it found, and filters a list
     // git made, which holds no worktree's files. Everyone else (the watcher,
     // a scoped sync) is handed single paths and has to ask.
@@ -2018,6 +2018,8 @@ function sourceScopeStamp(rootDir: string, ignoreChanges: GitIgnoreChanges): str
     catch { return ''; }
   };
   return hashContent(JSON.stringify([
+    // Indexes produced with the old matcher need one full scope reconciliation.
+    'tracked-nested-ignore',
     loadExtensionOverrides(rootDir), loadIncludeIgnoredPatterns(rootDir), loadExcludePatterns(rootDir), loadIncludePatterns(rootDir),
     ignoreFiles.map((file) => [file, ignoreRules(path.join(rootDir, file))]),
     gitDir ? ignoreRules(path.join(gitDir, 'info', 'exclude')) : '',
@@ -2052,6 +2054,28 @@ export function getGitHeadSha(rootDir: string): string | null {
  */
 function readOnlyGitEnv(): NodeJS.ProcessEnv {
   return { ...process.env, GIT_OPTIONAL_LOCKS: '0' };
+}
+
+/** Check only changed paths so Git-backed sync keeps its path-local scope. */
+function gitIgnoredCandidates(repoDir: string, candidates: string[]): Set<string> {
+  if (candidates.length === 0) return new Set();
+  try {
+    const ignored = execFileSync('git', ['check-ignore', '--no-index', '-z', '--stdin'], {
+      cwd: repoDir,
+      input: candidates.join('\0') + '\0',
+      encoding: 'utf8',
+      timeout: 10_000,
+      maxBuffer: 50 * 1024 * 1024,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+      env: readOnlyGitEnv(),
+    });
+    return new Set(ignored.split('\0').filter(Boolean).map(normalizePath));
+  } catch (error) {
+    // check-ignore returns 1 when none of the paths matches.
+    if ((error as { status?: number }).status === 1) return new Set();
+    throw error;
+  }
 }
 
 /**
@@ -2136,6 +2160,7 @@ function collectGitStatus(repoDir: string, prefix: string, out: GitChanges, isSo
   // ScopeIgnore: every embedded repo is judged by ITS OWN rules, never the
   // parent's, and a project below its repository's root by its own. (#766)
   const ig = buildDefaultIgnore(repoDir);
+  const candidates: Array<{ statusCode: string; rel: string; filePath: string }> = [];
 
   // One classifier for both candidate sources below, so a committed change is
   // filtered by exactly the rules a working-tree change is (#766, #999, #1829).
@@ -2164,14 +2189,7 @@ function collectGitStatus(repoDir: string, prefix: string, out: GitChanges, isSo
     // WAS indexed before an exclude was added still cleans itself out.
     if (exclude && exclude.ignores(filePath)) return;
 
-    if (statusCode === '??') {
-      out.added.push(filePath);
-    } else {
-      // M, MM, AM, A (staged), etc. — treat as modified. getChangedFiles
-      // re-decides added-vs-modified from the DB, so a committed `A` that the
-      // index never saw still lands in `added`.
-      out.modified.push(filePath);
-    }
+    candidates.push({ statusCode, rel, filePath });
   };
 
   const untrackedDirs: string[] = [];
@@ -2207,6 +2225,16 @@ function collectGitStatus(repoDir: string, prefix: string, out: GitChanges, isSo
     for (let i = 0; i + 1 < fields.length; i += 2) {
       classify(`${fields[i]!.charAt(0)} `, normalizePath(fields[i + 1]!), true);
     }
+  }
+
+  // Nested ignore rules affect tracked files too. Any deletion has already
+  // been retained, and explicitly included files are discovered separately.
+  const nested = candidates.filter(({ rel }) => rel.includes('/')).map(({ rel }) => rel);
+  const ignored = gitIgnoredCandidates(repoDir, nested);
+  for (const { statusCode, rel, filePath } of candidates) {
+    if (ignored.has(rel)) continue;
+    // getChangedFiles resolves added vs modified against the database.
+    (statusCode === '??' ? out.added : out.modified).push(filePath);
   }
 
   // Recurse embedded repos found under untracked dirs (at the dir itself or
@@ -5190,6 +5218,7 @@ export class ExtractionOrchestrator {
       // have been recreated locally; a previously indexed dirty path may have
       // vanished from git status after restore. Classify current disk vs DB once.
       const candidates = new Set([...gitChanges.deleted, ...gitChanges.modified, ...gitChanges.added, ...dirtyPaths!, ...this.sparseCheckoutChanges(), ...this.includedFileChanges()]);
+      if (candidates.size === 0) return { added, modified, removed };
       const scope = this.scopedSyncMatcher();
       const overrides = loadExtensionOverrides(this.rootDir);
       for (const filePath of candidates) {

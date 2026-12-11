@@ -4564,7 +4564,9 @@ export class QueryBuilder {
    */
   setMetadata(key: string, value: string): void {
     this.db.prepare(
-      'INSERT INTO project_metadata (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+      `INSERT INTO project_metadata (key, value, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+       WHERE project_metadata.value IS NOT excluded.value`
     ).run(key, value, Date.now());
   }
 

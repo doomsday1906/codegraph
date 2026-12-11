@@ -45,6 +45,7 @@ import type {
 } from '../types';
 import { stripCommentsForRegex } from '../strip-comments';
 import { dependsOn } from './package-deps';
+import { lineAt } from '../synth-utils';
 
 // =============================================================================
 // Route files
@@ -610,6 +611,15 @@ export interface RouteTable {
 
 const tables = new Map<string, RouteTable>();
 
+/**
+ * True for this framework's own route nodes: the ones whose name IS the path
+ * derived from their file. Express/SvelteKit routes in the same project name
+ * themselves differently and never match.
+ */
+function isScreenRoute(node: Node): boolean {
+  return routePathForFile(node.filePath) === node.name;
+}
+
 export function routeTable(context: ResolutionContext): RouteTable {
   const all = context.getNodesByKind('route');
   const key = context.getProjectRoot();
@@ -618,10 +628,7 @@ export function routeTable(context: ResolutionContext): RouteTable {
   const exact = new Map<string, Node>();
   const dynamic: RouteEntry[] = [];
   for (const node of all) {
-    // Only this framework's own route nodes: the ones whose name IS the path
-    // derived from their file. Express/SvelteKit routes in the same project
-    // name themselves differently and never match.
-    if (routePathForFile(node.filePath) !== node.name) continue;
+    if (!isScreenRoute(node)) continue;
     exact.set(node.name, node);
     if (node.name.includes('[')) dynamic.push({ node, segs: node.name.split('/').slice(1) });
   }
@@ -749,6 +756,14 @@ export const expoRouterResolver: FrameworkResolver = {
     return NAV_METHOD.test(name);
   },
 
+  navigation: {
+    // A project's own wrapper (`safePush`) is left out: its tail is its own
+    // name, which the failed-tail index cannot find by suffix.
+    tails: ['push', 'replace', 'navigate', 'dismissTo'],
+    // One table for the whole project, and any file's call matches against it.
+    scope: (route) => (isScreenRoute(route) ? [''] : null),
+  },
+
   extract(filePath: string, content: string) {
     const apiPath = apiRoutePathForFile(filePath);
     if (apiPath !== null) {
@@ -764,7 +779,7 @@ export const expoRouterResolver: FrameworkResolver = {
         const method = (m[1] ?? m[2])!;
         if (seen.has(method)) continue;
         seen.add(method);
-        const line = stripped.slice(0, m.index).split('\n').length;
+        const line = lineAt(stripped, m.index);
         const node: Node = {
           id: `route:${filePath}:${line}:${method}:${apiPath}`,
           kind: 'route',
@@ -809,7 +824,7 @@ export const expoRouterResolver: FrameworkResolver = {
         fromNodeId: node.id,
         referenceName: screen.name,
         referenceKind: 'calls',
-        line: stripped.slice(0, screen.index).split('\n').length,
+        line: lineAt(stripped, screen.index),
         column: 0,
         filePath,
         language,

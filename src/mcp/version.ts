@@ -20,10 +20,12 @@
 import * as fs from 'fs';
 import * as path from 'path';
 
+/** The `package.json` of the install this process runs from. */
+export const CodeGraphPackageJsonPath = path.join(__dirname, '..', '..', 'package.json');
+
 function readPackageVersion(): string {
   try {
-    const pkgPath = path.join(__dirname, '..', '..', 'package.json');
-    const raw = fs.readFileSync(pkgPath, 'utf8');
+    const raw = fs.readFileSync(CodeGraphPackageJsonPath, 'utf8');
     const parsed = JSON.parse(raw);
     if (typeof parsed?.version === 'string' && parsed.version.length > 0) {
       return parsed.version;
@@ -44,19 +46,17 @@ function runtimeIdentity(pkgPath: string): string {
     ? `${parsed.version}+aw.${revision}` : parsed.version;
 }
 
-const ownPackage = path.join(__dirname, '..', '..', 'package.json');
-
 /** A maintained build must not attach to a different commit's daemon. */
 export const CodeGraphRuntimeIdentity = (() => {
   try {
-    return runtimeIdentity(ownPackage);
+    return runtimeIdentity(CodeGraphPackageJsonPath);
   } catch { /* Ordinary upstream installations use the package version. */ }
   return CodeGraphPackageVersion;
 })();
 
 /** Where a maintained deployment keeps the release its launcher starts (scripts/deploy-local.mjs). */
 const deployment: { installed?: unknown; launcher?: unknown } = (() => {
-  try { return JSON.parse(fs.readFileSync(ownPackage, 'utf8')).agentworkspace ?? {}; } catch { return {}; }
+  try { return JSON.parse(fs.readFileSync(CodeGraphPackageJsonPath, 'utf8')).agentworkspace ?? {}; } catch { return {}; }
 })();
 
 /** The launcher of a maintained deployment; null for other installations. */
@@ -69,4 +69,26 @@ export const InstalledLauncher = typeof deployment.launcher === 'string' ? deplo
 export function installedRuntimeIdentity(): string | null {
   if (typeof deployment.installed !== 'string') return null;
   try { return runtimeIdentity(path.join(deployment.installed, 'package.json')); } catch { return null; }
+}
+
+/**
+ * Whether `version` is a CodeGraph release older than `than` — the test a
+ * launcher applies before it replaces a running daemon (#2335). Compare the
+ * numeric release for plain versions and exact maintained identities. The
+ * maintained revision still distinguishes builds for IPC, but it gives
+ * neither build precedence within one release. Prereleases, unknown build
+ * suffixes and the "0.0.0-unknown" sentinel do not compare.
+ */
+export function isOlderRelease(version: string, than: string): boolean {
+  const a = parseRelease(version);
+  const b = parseRelease(than);
+  if (!a || !b) return false;
+  if (a[0] !== b[0]) return a[0] < b[0];
+  if (a[1] !== b[1]) return a[1] < b[1];
+  return a[2] < b[2];
+}
+
+function parseRelease(version: string): [number, number, number] | null {
+  const m = /^(\d+)\.(\d+)\.(\d+)(?:\+aw\.[a-f0-9]{40})?$/.exec(version);
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
 }

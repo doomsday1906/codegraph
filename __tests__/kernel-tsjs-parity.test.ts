@@ -98,6 +98,212 @@ describe.skipIf(!kernelBuilt)('kernel TS/JS extraction parity', () => {
 
   it.each([
     ['ts', 'typescript'], ['tsx', 'tsx'], ['js', 'javascript'], ['jsx', 'jsx'],
+  ] as const)('named object literals own their members: %s (#2300)', (ext, language) => {
+    const source = [
+      '/* é😀 */ const Api = { read() { helper(); }, close: () => helper(), gen: function* () { yield 1; }, \'quoted-key\': function () {}, [dyn()]() { helper(); }, eager: helper(), alias: helper, helper };',
+      'function helper() {}',
+      '/** Saved. */',
+      'export const Exported = { save() { helper(); } };',
+      '(function () { const Local = { run() { helper(); } }, data = { x: 1 }; Local.run(); window.WS = { ws() { Local.run(); } }; })();',
+      'App.utils = { pad(s) { return s; } };',
+      '// The page.',
+      'dw_page = { start() { helper(); } };',
+      'function setup() { ns.late = { go() {} }; let h; h = { on() {} }; }',
+      'module.exports = { cjs() {} };',
+      'Foo.prototype = { proto() {} };',
+      'self.handlers = { click() {} };',
+      'consume({ ephemeral() {} });',
+      '',
+    ].join('\n');
+    for (const ending of ['\n', '\r\n']) {
+      const result = assertParity(`literal.${ext}`, source.replace(/\n/g, ending), language);
+      expect(result.nodes.map((n) => n.qualifiedName)).toEqual(expect.arrayContaining([
+        'Api::read', 'Api::close', 'Api::gen', 'Api::quoted-key', 'Exported::save', 'Local::run', 'window.WS',
+        'window.WS::ws', 'App.utils::pad', 'dw_page::start', 'ns.late::go', 'self.handlers::click',
+        'module.exports::cjs',
+      ]));
+      // A plain name reassigned inside a function is a local, not a namespace.
+      for (const name of ['proto', 'ephemeral', 'data', 'on']) expect(result.nodes.some((n) => n.name === name), name).toBe(false);
+    }
+  });
+
+  it.each([
+    ['ts', 'typescript'], ['tsx', 'tsx'], ['js', 'javascript'], ['jsx', 'jsx'],
+  ] as const)('a constructor\'s prototype and static functions are its methods: %s (#2966)', (ext, language) => {
+    const source = [
+      '/* é😀 */ function Hooks() { this.validate(); }',
+      '/** Checks a hook. */',
+      'Hooks.prototype.validate = function (hook) { return check(hook); };',
+      'Hooks.prototype.add = async function add(hook) { this.validate(hook); };',
+      'Hooks.prototype.size = () => 0;',
+      'Hooks.prototype.each = function* () { yield 1; };',
+      'Hooks.create = function build() { return new Hooks(); };',
+      'class Widget {}',
+      'Widget.prototype.render = function () { return 1; };',
+      '(function () { function Queue() {} Queue.prototype.push = function (x) { return x; }; })();',
+      'function factory() { function Stack() {} Stack.prototype.peek = function () { return 1; }; return Stack; }',
+      'app.use = function use() {};',
+      'exports.handle = function () {};',
+      'Later.prototype.early = function () {};',
+      'function Later() {}',
+      "Later.prototype['computed'] = function () {};",
+      'const proto = module.exports = { inspect() { return this.toJSON(); }, toJSON() { return {}; } };',
+      'function check(h) { return h; }',
+      '',
+    ].join('\n');
+    for (const ending of ['\n', '\r\n']) {
+      const result = assertParity(`proto.${ext}`, source.replace(/\n/g, ending), language);
+      const methods = result.nodes.filter((n) => n.kind === 'method').map((n) => `${n.qualifiedName}${n.isStatic ? ' static' : ''}`);
+      expect(methods.sort()).toEqual([
+        'Hooks::add', 'Hooks::create static', 'Hooks::each', 'Hooks::size', 'Hooks::validate',
+        'Queue::push', 'Widget::render', 'factory::Stack::peek',
+      ]);
+      expect(result.nodes.filter((n) => n.qualifiedName.startsWith('module.exports::')).map((n) => `${n.name} ${n.isExported}`))
+        .toEqual(['inspect true', 'toJSON true']);
+      for (const name of ['build', 'early', 'computed']) expect(result.nodes.some((n) => n.name === name), name).toBe(false);
+      expect(result.nodes.find((n) => n.qualifiedName === 'Hooks::validate')?.docstring).toContain('Checks a hook');
+    }
+  });
+
+  it.each([
+    ['ts', 'typescript'], ['tsx', 'tsx'], ['js', 'javascript'], ['jsx', 'jsx'],
+  ] as const)('a default-exported object owns its members: %s (#3393)', (ext, language) => {
+    const source = [
+      'import { helper } from "./helper";',
+      '/** The é😀 actions. */',
+      'export default {',
+      '  fetchUser() { return helper(); },',
+      '  async save() { return this.fetchUser(); },',
+      '  close: () => helper(),',
+      '  gen: function* () { yield 1; },',
+      "  'quoted-key': function () {},",
+      '  [dyn()]() { helper(); },',
+      '  eager: helper(),',
+      '  alias: helper,',
+      '  helper,',
+      '  nested: { inner() { helper(); } },',
+      '};',
+      '',
+    ].join('\n');
+    // A store file (the Vuex vocabulary): a whole module keeps its
+    // collections' functions and gets no owner; a split one gets its owner;
+    // one with neither is left unwalked.
+    const whole = 'export default {\n  namespaced: true,\n  state: () => ({ n: helper() }),\n  actions: { inc({ commit }) { commit("INC"); } },\n  mutations: { INC(state) { state.n++; } },\n};\nfunction helper() { return 0; }\n';
+    const split = '// Vuex actions, read with getters.\nexport default {\n  async load({ commit, getters }) { commit("SET", await api.get(getters.id)); },\n};\nfunction other() {}\n';
+    const neither = '// Vuex: namespaced actions.\nimport actions from "./actions";\nexport default { namespaced: true, state: { n: count() }, actions };\nfunction count() { return 0; }\nfunction more() {}\n';
+    for (const ending of ['\n', '\r\n']) {
+      const result = assertParity(`actions.${ext}`, source.replace(/\n/g, ending), language);
+      const owner = result.nodes.find((n) => n.qualifiedName === 'default');
+      expect(owner?.kind).toBe('constant');
+      expect(owner?.isExported).toBe(true);
+      expect(owner?.docstring).toContain('actions');
+      expect(result.nodes.filter((n) => n.qualifiedName.startsWith('default::')).map((n) => `${n.name} ${n.isExported}`).sort())
+        .toEqual(['close true', 'fetchUser true', 'gen true', 'quoted-key true', 'save true']);
+      expect(result.nodes.some((n) => n.name === 'inner')).toBe(false);
+
+      const wholeResult = assertParity(`module.${ext}`, whole.replace(/\n/g, ending), language);
+      expect(wholeResult.nodes.map((n) => n.qualifiedName)).toEqual(expect.arrayContaining(['inc', 'INC']));
+      expect(wholeResult.nodes.some((n) => n.qualifiedName === 'default' || n.name === 'state')).toBe(false);
+      const splitResult = assertParity(`split.${ext}`, split.replace(/\n/g, ending), language);
+      expect(splitResult.nodes.map((n) => n.qualifiedName)).toEqual(expect.arrayContaining(['default', 'default::load']));
+      const neitherResult = assertParity(`index.${ext}`, neither.replace(/\n/g, ending), language);
+      expect(neitherResult.nodes.some((n) => n.qualifiedName === 'default')).toBe(false);
+      expect(neitherResult.unresolvedReferences.some((r) => r.referenceName === 'count')).toBe(false);
+    }
+  });
+
+  it.each([['ts', 'typescript'], ['tsx', 'tsx']] as const)('an awaited call with type arguments names its callee: %s (#2586)', (ext, language) => {
+    const source = [
+      'export async function a() { return await fetchApi<User>("/me"); }',
+      'export async function b() { return await api.fetchApi<User>("/me"); }',
+      'export async function c() { return (await load())(); }',
+      'export async function d() { return (await fetchApi<User>("/me")).json(); }',
+      'export async function e() { return await api.get<User>("/me").then(r => r); }',
+      'export async function f() { return await /* typed */ fetchApi<User>("/me"); }',
+      'export async function g() { return await await fetchApi<User>("/me"); }',
+      'export async function h() { return await // typed\n fetchApi<User>("/me").then(r => r); }',
+      '',
+    ].join('\n');
+    const result = assertParity(`awaited.${ext}`, source, language);
+    const calls = result.unresolvedReferences.filter((r) => r.referenceKind === 'calls').map((r) => r.referenceName);
+    expect(calls).toEqual(expect.arrayContaining(['fetchApi', 'api.fetchApi', 'fetchApi().json', 'api.get().then']));
+    expect(calls.some((n) => /^await|^\/[*/]/.test(n))).toBe(false);
+  });
+
+  it.each(['bundle.js', 'vendor-min.js', 'vendor.min.js'])('a minified bundle keeps its literals unowned: %s (#2300)', (file) => {
+    // Mostly long lines dense with code punctuation, as a minifier writes them.
+    const line = `var a={b:function(){return c(1,2)},d:function(e){return e}};window.L={f:function(){return a.b()}};`.repeat(40);
+    const result = assertParity(file, `${line}\n${line}\n`, 'javascript');
+    expect(result.nodes.some((n) => n.kind === 'function' && (n.name === 'b' || n.name === 'f'))).toBe(false);
+  });
+
+  describe.each([
+    ['ts', 'typescript'], ['tsx', 'tsx'], ['js', 'javascript'], ['jsx', 'jsx'],
+  ] as const)('a store exported by a later statement: %s', (ext, language) => {
+    it.each(['LF', 'CRLF'])('keeps its actions (%s)', (ending) => {
+      // `export default useStore;` is found by a multiline regex over the
+      // source. JS's `$` matches before the `\r` of a CRLF line ending; the
+      // kernel's must too, or a Windows checkout loses the store's actions.
+      const source = [
+        'import { create } from "zustand";',
+        'const useStore = create((set) => ({ inc: () => set({}) }));',
+        'export default useStore;',
+        '',
+      ].join(ending === 'CRLF' ? '\r\n' : '\n');
+      const result = assertParity(`store.${ext}`, source, language);
+      expect(result.nodes.some((n) => n.kind === 'function' && n.name === 'inc')).toBe(true);
+    });
+
+    it.each([
+      ['items$', 'export { items$ };', true],
+      ['$items', 'export { $items as default };', true],
+      ['items', 'export { items$ };', false],
+      ['items', 'export { $items };', false],
+    ] as const)('an export clause names %s only whole: `%s`', (name, exportLine, kept) => {
+      // `\b` takes a `$` for a separator: it can't bound `items$` or
+      // `$items`, and it finds `items` inside both. `other` keeps the
+      // negative cases above assertParity's node floor.
+      const source = [
+        'import { create } from "zustand";',
+        `const ${name} = create((set) => ({ inc: () => set({}) }));`,
+        'const other = 1;',
+        exportLine,
+        '',
+      ].join('\n');
+      const result = assertParity(`store.${ext}`, source, language);
+      expect(result.nodes.some((n) => n.kind === 'function' && n.name === 'inc')).toBe(kept);
+    });
+  });
+
+  describe.each([
+    ['ts', 'typescript'], ['tsx', 'tsx'], ['js', 'javascript'], ['jsx', 'jsx'],
+  ] as const)('a store whose name has a `$`, exported by a later statement: %s', (ext, language) => {
+    // The later-export check builds a regex from the name. Its `$` must match
+    // the character, as the kernel's escaped pattern does, not a line end.
+    const store = (name: string, ...exportLines: string[]) => [
+      'import { create } from "zustand";',
+      `const ${name} = create((set) => ({ inc: () => set({}) }));`,
+      ...exportLines,
+      '',
+    ].join('\n');
+
+    it.each([
+      ['items$', 'export default items$;'],
+      ['$store', 'export default $store;'],
+      ['a$b', 'export { a$b };'],
+    ])('keeps its actions (%s)', (name, exportLine) => {
+      const result = assertParity(`store.${ext}`, store(name, exportLine), language);
+      expect(result.nodes.some((n) => n.kind === 'function' && n.name === 'inc')).toBe(true);
+    });
+
+    it('is not exported by a different name at a line end', () => {
+      const result = assertParity(`store.${ext}`, store('items$', 'const items = 1;', 'export {', '  items', '};'), language);
+      expect(result.nodes.some((n) => n.kind === 'function' && n.name === 'inc')).toBe(false);
+    });
+  });
+
+  it.each([
+    ['ts', 'typescript'], ['tsx', 'tsx'], ['js', 'javascript'], ['jsx', 'jsx'],
   ] as const)('same-line accessors retain distinct identities after Unicode: %s (#1349)', (ext, language) => {
     const source = 'class Point { /* é😀 */ get x() { return read(); } set x(v) { write(v); } }';
     const result = assertParity(`point.${ext}`, source, language);
@@ -174,8 +380,17 @@ async function exprReceivers(x, y) {
   f().list.map(g);
   (() => 1).call(null);
   this.a.b.run();
+  this.listeners[type].push(h);
+  this[k].stop();
+  this['svc'].start();
+  ${typed ? 'this.items![0].save(); (this.items[1] as X).save();' : ''}
   super.stop();
   new Runner().go();
+  (new ns.Widget(1)).draw();
+  new (pick())().go();
+  new Runner().a.run();
+  new this.constructor().copy(x);
+  new this().init();
   window.Api.start();
 }
 `, language);
@@ -184,8 +399,85 @@ async function exprReceivers(x, y) {
       .map((r) => r.referenceName)).toEqual([
         'list().map', 'list', 'x.run',
         ...(typed ? ['x.run', 'y.run', 'x.stop', 'getTarget().install', 'getTarget', 'has'] : []),
-        'f', 'run', 'stop', 'go', 'start',
+        'f', 'run', 'this.listeners[].push', 'this.svc.start',
+        ...(typed ? ['this.items[].save', 'this.items[].save'] : []),
+        'stop', 'new Runner().go', 'new ns.Widget().draw', 'pick', 'copy', 'init', 'start',
       ]);
+  });
+
+  it.each([
+    ['ts', 'typescript'], ['tsx', 'tsx'], ['js', 'javascript'], ['jsx', 'jsx'],
+  ] as const)('walks a module-scope destructuring declaration like a body does: %s (#2340)', (ext, language) => {
+    const typed = language === 'typescript' || language === 'tsx';
+    const result = assertParity(`fixture.${ext}`, `
+import { handler } from './h';
+const { a } = useFoo(1);
+let [b, c] = pair();
+var { d: { e } } = nested();
+const { f = fallback() } = withDefault(handler);
+const [g = other(), ...rest] = list(() => inArrow(handler));
+export const { h } = exported(new Store());
+export const { useGetUserQuery } = api;
+${typed ? 'const { k }: Shape = make();' : ''}
+function probe() { const { j } = inner(); return j; }
+export function second() { return probe(); }
+`, language);
+    const calls = result.unresolvedReferences.filter((r) => r.referenceKind === 'calls').map((r) => r.referenceName);
+    expect(calls).toEqual(expect.arrayContaining([
+      'useFoo', 'pair', 'nested', 'fallback', 'withDefault', 'other', 'list', 'inArrow', 'exported', 'inner',
+      ...(typed ? ['make'] : []),
+    ]));
+  });
+
+  it.each([
+    ['ts', 'typescript'], ['tsx', 'tsx'],
+  ] as const)('typed styled tags are components, parsed as comparisons or not: %s', (ext, language) => {
+    // `styled.div<Props>\`…\`` parses as `(styled.div < Props) > \`…\``; the
+    // type argument's own operators sit between (`<A | B>`, `<Partial<A>>`).
+    const result = assertParity(`styles.${ext}`, `
+import styled, { css } from 'styled-components';
+import { s } from './theme';
+type Props = { align: 'start' | 'end' };
+const Plain = styled.div\`color: red;\`;
+export const Wrapper = styled.div<Props>\`color: \${(p) => s(p.align)};\`;
+const CloseAction = styled.div<{ animation: Animation | null }>\`top: 0;\`;
+const Content = styled(Plain)<Props>\`padding: 4px;\`;
+const NudeButton = styled(Plain).attrs((props: Props) => ({ type: "button" }))<Props>\`\`;
+const Either = styled.div<Props | Other>\`color: red;\`;
+const Nested = styled.div<Partial<Props>>\`color: red;\`;
+const Mixin = css<Props>\`color: red;\`;
+const Compared = styled.length < LIMIT > 2;
+const lowerCase = styled.div<Props>\`color: red;\`;
+`, language);
+    const kind = (name: string) => result.nodes.filter((n) => n.name === name).map((n) => n.kind);
+    for (const name of ['Plain', 'Wrapper', 'CloseAction', 'Content', 'NudeButton', 'Either', 'Nested']) {
+      expect(kind(name), name).toEqual(['component']);
+    }
+    for (const name of ['Mixin', 'Compared', 'lowerCase']) expect(kind(name), name).toEqual(['constant']);
+  });
+
+  it.each([
+    ['tsx', 'tsx'], ['js', 'javascript'], ['jsx', 'jsx'],
+  ] as const)('edges the file-scope values a component reads or renders: %s', (ext, language) => {
+    // `.jsx` was left out of the value-reference languages on both paths, so
+    // this file had none of these edges as .jsx and all of them as .js or .tsx.
+    const result = assertParity(`routes.${ext}`, `
+import { lazy } from 'react';
+import Loadable from './Loadable';
+const LoginPage = Loadable(lazy(() => import('./pages/Login')));
+const ROUTE_TABLE = [{ path: '/login', label: 'Login' }];
+const THEME_TOKENS = { color: 'red', size: 12 };
+export function AuthRoutes() { return <LoginPage />; }
+export function Nav() {
+  return <ul style={{ color: THEME_TOKENS.color }}>{ROUTE_TABLE.map((r) => <li key={r.path}>{r.label}</li>)}</ul>;
+}
+export const Box = () => <div data-size={THEME_TOKENS.size} />;
+`, language);
+    const name = (id: string) => result.nodes.find((n) => n.id === id)?.name;
+    expect(result.edges
+      .filter((e) => e.kind === 'references' && e.metadata?.valueRef === true)
+      .map((e) => `${name(e.source)} -> ${name(e.target)}`)
+      .sort()).toEqual(['AuthRoutes -> LoginPage', 'Box -> THEME_TOKENS', 'Nav -> ROUTE_TABLE', 'Nav -> THEME_TOKENS']);
   });
 
   it('torture fixture (tsx): components, stores, RTK, fn-refs, value-refs, decorators', () => {
@@ -219,6 +511,11 @@ async function exprReceivers(x, y) {
         + comments(0) + 'def helper(): return VALUE\n';
       assertParity('comments.py', source.replace(/\n/g, ending), 'python');
     });
+
+  it('torture fixture (java records): components, compact ctors, nested/local/generic records', () => {
+    const file = path.join(FIXTURE_DIR, 'TortureRecord.java');
+    assertParity('fixtures/TortureRecord.java', fs.readFileSync(file, 'utf8'), 'java');
+  });
 
   it('torture fixture (python): decorators, self fn-refs, imports, shadowing', () => {
     const file = path.join(FIXTURE_DIR, 'torture.py');
@@ -274,6 +571,49 @@ class Consumer:
     expect(result.unresolvedReferences.some(r => r.referenceKind === 'calls' && r.referenceName === 'c.Fetch')).toBe(true);
   });
 
+  it('Go calls on new(T) and make(T) keep the type; on append, the bare method name (#3237)', () => {
+    const result = assertParity('builtins.go', `package demo
+type Route struct{}
+func (r *Route) Host(h string) *Route { return r }
+type Set map[string]struct{}
+type List []int
+func use(list List) *Route {
+	make(Set).Add("k")
+	_ = append(list, 1).Len()
+	_ = New().Host("y")
+	return new(Route).
+		Host("x").
+		Path("/p")
+}
+`, 'go');
+    const names = result.unresolvedReferences.filter(r => r.referenceKind === 'calls').map(r => r.referenceName);
+    expect(names.sort()).toEqual(['Len', 'New', 'New().Host', 'Path', 'append', 'make', 'make(Set).Add', 'new', 'new(Route).Host']);
+  });
+
+  it.each(['LF', 'CRLF'])('Go selector values stoplist the whole name, not the field (%s)', (ending) => {
+    // The stoplist holds bare words like Python's `None`; `raft.None` (etcd)
+    // and cgo's `C.NULL` are still values. The name is operand + field, so a
+    // break or comment after the dot keeps it; one inside the operand doesn't.
+    const source = `package demo
+import "example.com/raft"
+type Store struct{}
+func (s *Store) new() any { return nil }
+func wire(s *Store) {
+	Submit(raft.None, C.NULL, None, nil)
+	pool := sync.Pool{New: s.new}
+	Submit(raft.
+		Next, raft./* c */ Prev, raft.// c
+		Last)
+	Submit(s.
+		inner.Fetch)
+	_ = pool
+}
+`;
+    const result = assertParity('values.go', ending === 'CRLF' ? source.replace(/\n/g, '\r\n') : source, 'go');
+    const names = result.unresolvedReferences.filter(r => r.referenceKind === 'function_ref').map(r => r.referenceName);
+    expect(names.sort()).toEqual(['C.NULL', 'raft.Last', 'raft.Next', 'raft.None', 'raft.Prev', 's.new']);
+  });
+
   it.each(REAL_SOURCES)('real source parity: %s', (rel) => {
     const file = path.join(__dirname, '..', rel);
     assertParity(rel, fs.readFileSync(file, 'utf8'), 'typescript');
@@ -290,6 +630,7 @@ class Consumer:
     ['torture.tsx', 'tsx'],
     ['torture.js', 'javascript'],
     ['Torture.java', 'java'],
+    ['TortureRecord.java', 'java'],
     ['torture.py', 'python'],
     ['torture.go', 'go'],
   ] as const)('torture fixture CRLF parity: %s', (name, lang) => {

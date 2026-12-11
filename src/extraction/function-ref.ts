@@ -29,10 +29,15 @@
  * receiver isn't `this`/`self` (`pool.submit(obj.method)`, `Submit(c.store.Fetch)`)
  * retain their receiver (#1820), so resolution can use type/import scope
  * before considering a unique method name.
+ *
+ * A Rust macro's arguments are a flat token tree with none of these
+ * containers in it: the values written there are read from the tokens by
+ * `languages/rust-macro-calls.ts` (#3484) and join the candidates here.
  */
 
 import type { Node as SyntaxNode } from 'web-tree-sitter';
-import { getNodeText, getChildByField } from './tree-sitter-helpers';
+import { getNodeText, getChildByField, namedChildrenOf, childrenOf } from './tree-sitter-helpers';
+import { pushAll } from '../utils';
 
 export interface FnRefCandidate {
   name: string;
@@ -120,7 +125,7 @@ export interface FnRefSpec {
 }
 
 /** Names that are never function references even when grammars call them identifiers. */
-const NAME_STOPLIST = new Set([
+export const NAME_STOPLIST: ReadonlySet<string> = new Set([
   'this',
   'self',
   'super',
@@ -246,6 +251,9 @@ const RUST_SPEC: FnRefSpec = {
     ['static_item', { mode: 'varinit', field: 'value' }],
     ['let_declaration', { mode: 'varinit', field: 'value' }],
   ]),
+  // `g.map(Graph::counts)`, `map(Self::helper)`, `or_else(fs::default_sep)`:
+  // a function passed through its path (#3254), resolved as that path's call.
+  special: new Set(['scoped_identifier']),
 };
 
 const JAVA_SPEC: FnRefSpec = {
@@ -355,9 +363,13 @@ const PASCAL_SPEC: FnRefSpec = {
   idTypes: new Set(['identifier']),
   dispatch: new Map<string, CaptureRule>([
     ['exprArgs', { mode: 'args' }],
-    ['assignment', { mode: 'rhs', field: 'rhs' }], // OnClick := Handler
+    ['assignment', { mode: 'rhs', field: 'rhs' }], // OnClick := @Handler
   ]),
   unwrap: new Map<string, string | null>([['exprUnary', 'operand']]), // @Handler
+  // A bare name (`OnClick := Handler`, `Register(Handler)`) is a paren-less
+  // name the extractor records itself, linked by scope (#2514); only the
+  // explicit `@Handler` is a function value here.
+  addressOfOnly: true,
 };
 
 /**
@@ -438,8 +450,7 @@ export function captureFnRefCandidates(
   switch (rule.mode) {
     case 'args':
     case 'list': {
-      for (let i = 0; i < container.namedChildCount; i++) {
-        const child = container.namedChild(i);
+      for (const child of container.namedChildren) {
         if (child) valueNodes.push(child);
       }
       break;
@@ -582,9 +593,8 @@ function normalizeValue(
       return inner ? normalizeValue(inner, spec, source, depth + 1) : [];
     }
     const results: NormalizedRef[] = [];
-    for (let i = 0; i < node.namedChildCount; i++) {
-      const child = node.namedChild(i);
-      if (child) results.push(...normalizeValue(child, spec, source, depth + 1));
+    for (const child of node.namedChildren) {
+      if (child) pushAll(results, normalizeValue(child, spec, source, depth + 1));
     }
     return results;
   }
@@ -621,8 +631,7 @@ function normalizeValue(
 /** Rightmost descendant-or-self named child of one of the given types. */
 function lastNamedOfType(node: SyntaxNode, types: Set<string>): SyntaxNode | null {
   let found: SyntaxNode | null = null;
-  for (let i = 0; i < node.namedChildCount; i++) {
-    const child = node.namedChild(i);
+  for (const child of node.namedChildren) {
     if (!child) continue;
     if (types.has(child.type)) found = child;
     const deeper = lastNamedOfType(child, types);
@@ -646,8 +655,7 @@ function normalizeSpecial(
     //     the deferred obj.method class)
     case 'method_reference': {
       let last: SyntaxNode | null = null;
-      for (let i = 0; i < node.namedChildCount; i++) {
-        const child = node.namedChild(i);
+      for (const child of node.namedChildren) {
         if (child && child.type === 'identifier') last = child;
       }
       if (!last) return [];
@@ -665,14 +673,26 @@ function normalizeSpecial(
       return [];
     }
 
+    // Rust `Graph::counts`, `crate::graph::Graph::counts`, `Self::helper`
+    // (#3254): a function named through its path. The whole path is kept;
+    // resolution reads it as the same path written as a call would be, so the
+    // module, `use` and `Self` rules of a call decide what it names. Only a
+    // function-like last segment qualifies (a capitalized one is a variant or
+    // a constant); a generic path (`Vec::<u8>::new`) is left alone.
+    case 'scoped_identifier': {
+      const name = getChildByField(node, 'name');
+      if (!name || name.type !== 'identifier' || !/^(?:r#)?[a-z_]/.test(getNodeText(name, source))) return [];
+      const text = getNodeText(node, source).replace(/\s+/g, '');
+      return /^[A-Za-z_][\w:#]*$/.test(text) ? [{ name: text, node: name }] : [];
+    }
+
     // Kotlin `::targetCb` (one part) / `OtherClass::handle` (two parts —
     // receiver is a type_identifier; lowercase receivers are variables, the
     // deferred obj.method class).
     case 'callable_reference': {
       let receiver: SyntaxNode | null = null;
       let member: SyntaxNode | null = null;
-      for (let i = 0; i < node.namedChildCount; i++) {
-        const child = node.namedChild(i);
+      for (const child of node.namedChildren) {
         if (!child) continue;
         if (child.type === 'type_identifier') receiver = child;
         if (child.type === 'simple_identifier') member = child;
@@ -692,8 +712,7 @@ function normalizeSpecial(
     // nothing.
     case 'navigation_expression': {
       if (!getNodeText(node, source).startsWith('this::')) return [];
-      for (let i = 0; i < node.namedChildCount; i++) {
-        const child = node.namedChild(i);
+      for (const child of namedChildrenOf(node)) {
         if (child && child.type === 'navigation_suffix' && getNodeText(child, source).startsWith('::')) {
           const id = child.namedChild(child.namedChildCount - 1);
           if (id) return [{ name: `this.${getNodeText(id, source)}`, node: id }];
@@ -770,7 +789,14 @@ function normalizeSpecial(
       const isThisReceiver = expr
         ? expr.type === 'this_expression' || expr.type === 'this'
         : getNodeText(node, source).startsWith('this.');
-      return isThisReceiver ? [{ name: getNodeText(name, source), node: name }] : [];
+      if (isThisReceiver) return [{ name: getNodeText(name, source), node: name }];
+      // A method group through a receiver — `Task.Run(worker.Run)`, `Action
+      // later = worker.Run;` (#2906): keep the receiver, as Go and Python
+      // member values do, and let resolution type it; a `this.` before a
+      // field is no part of it. Its name is no file's own, so it skips the
+      // name gate. Mirrored in the kernel (csharp.rs normalize_fn_ref_value).
+      const value = getNodeText(node, source).replace(/\s+/g, '').replace(/^this\./, '');
+      return /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+$/.test(value) ? [{ name: value, node: name, skipGate: true }] : [];
     }
 
     // PHP string callable — trustworthy ONLY as an argument to a known
@@ -839,8 +865,7 @@ function normalizeSpecial(
 
 /** Content of a PHP string literal node (single- or double-quoted). */
 function phpStringContent(node: SyntaxNode, source: string): string | null {
-  for (let i = 0; i < node.namedChildCount; i++) {
-    const child = node.namedChild(i);
+  for (const child of namedChildrenOf(node)) {
     if (child?.type === 'string_content') return getNodeText(child, source).trim();
   }
   return null;
@@ -868,4 +893,163 @@ function rubyEnclosingCall(node: SyntaxNode): SyntaxNode | null {
     if (cur.type === 'call') return cur;
   }
   return null;
+}
+
+// ---------------------------------------------------------------------------
+// Go: a local that shadows the function a value names (#2596)
+// ---------------------------------------------------------------------------
+
+/**
+ * Go nodes that open a scope a local can be declared in: a block, the implicit
+ * block of an `if` / `for` / `switch` / `select` statement, and each clause of
+ * a `switch` or `select`.
+ */
+const GO_SCOPE_TYPES = new Set([
+  'block',
+  'if_statement',
+  'for_statement',
+  'expression_switch_statement',
+  'type_switch_statement',
+  'select_statement',
+  'expression_case',
+  'default_case',
+  'type_case',
+  'communication_case',
+]);
+
+/**
+ * Where a Go function-value candidate sits: the innermost scope node around
+ * it, and the unit it is written in: the function or method declaration, or
+ * for a func literal at file scope (`var h = func(…) {…}`) the outermost
+ * literal, else null. Mirrored in the kernel (go.rs `go_fn_ref_site`).
+ */
+export interface GoFnRefSite {
+  scope: number;
+  unit: SyntaxNode | null;
+}
+
+/** {@link GoFnRefSite} of the value container `node`. */
+export function goFnRefSite(node: SyntaxNode): GoFnRefSite {
+  let scope = -1;
+  let literal: SyntaxNode | null = null;
+  for (let cur: SyntaxNode | null = node; cur; cur = cur.parent) {
+    if (scope < 0 && GO_SCOPE_TYPES.has(cur.type)) scope = cur.id;
+    if (cur.type === 'function_declaration' || cur.type === 'method_declaration') return { scope, unit: cur };
+    if (cur.type === 'func_literal') literal = cur;
+  }
+  return { scope, unit: literal };
+}
+
+/**
+ * The names among `names` that a Go function binds itself, keyed
+ * `<unit id>|<name>`: its func literals' parameters, `:=`, `var` and `const`,
+ * range and type-switch variables, and a select case's received value. Such a
+ * local shadows a package function of the same name for the rest of its
+ * scope, which the resolver reads per use (`isGoLocallyBound`). A name the
+ * function's own receiver, parameters or results bind is left out: those
+ * cover its whole body, so every use is the local and one reference is
+ * enough. Mirrored in the kernel (go.rs `go_local_bindings`).
+ */
+export function goLocalBindings(
+  units: Iterable<SyntaxNode>,
+  names: ReadonlySet<string>,
+  source: string
+): Set<string> {
+  const out = new Set<string>();
+  for (const unit of units) {
+    const bind = (id: SyntaxNode | null | undefined): void => {
+      if (id?.type !== 'identifier') return;
+      const name = getNodeText(id, source);
+      if (names.has(name)) out.add(`${unit.id}|${name}`);
+    };
+    const declares = (n: SyntaxNode): boolean => {
+      for (const c of childrenOf(n)) {
+        if (c && !c.isNamed && c.type === ':=') return true;
+      }
+      return false;
+    };
+    const stack: SyntaxNode[] = [unit];
+    while (stack.length > 0) {
+      const n = stack.pop()!;
+      switch (n.type) {
+        case 'short_var_declaration':
+          for (const c of getChildByField(n, 'left')?.namedChildren ?? []) bind(c);
+          break;
+        case 'range_clause':
+        case 'receive_statement':
+          if (declares(n)) for (const c of getChildByField(n, 'left')?.namedChildren ?? []) bind(c);
+          break;
+        case 'type_switch_statement':
+          for (const c of getChildByField(n, 'alias')?.namedChildren ?? []) bind(c);
+          break;
+        case 'var_spec':
+        case 'const_spec':
+        case 'parameter_declaration':
+        case 'variadic_parameter_declaration':
+          for (const c of n.childrenForFieldName('name')) bind(c);
+          break;
+      }
+      for (let i = n.namedChildCount - 1; i >= 0; i--) {
+        const c = n.namedChild(i);
+        if (c) stack.push(c);
+      }
+    }
+    for (const field of ['receiver', 'parameters', 'result']) {
+      const list = getChildByField(unit, field);
+      if (list?.type !== 'parameter_list') continue;
+      for (const p of list.namedChildren) {
+        if (p.type !== 'parameter_declaration' && p.type !== 'variadic_parameter_declaration') continue;
+        for (const c of p.childrenForFieldName('name')) {
+          if (c.type === 'identifier') out.delete(`${unit.id}|${getNodeText(c, source)}`);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * The Go function-value candidates that need one reference per scope instead
+ * of one per function (#2596), each with the id of the scope it sits in. A
+ * function records a value-use of a name once, at its first use; but when the
+ * function also binds that name itself, the first use can be the local while
+ * a later one, in another scope, is the package function. The resolver drops
+ * a use the local shadows, so the later use needs a reference of its own. One
+ * per scope node is enough: within one scope a local declared before the
+ * first use still covers every later use. Only a name a function uses at
+ * least twice is looked up, so a candidate's position is read from the tree
+ * just for those. Mirrored in the kernel (go.rs `go_scoped_fn_ref_scopes`).
+ */
+export function goScopedFnRefScopes<C extends { name: string; fromNodeId: string; goNode?: SyntaxNode }>(
+  candidates: ReadonlyArray<C>,
+  source: string
+): Map<C, number> {
+  const groups = new Map<string, C[]>();
+  for (const c of candidates) {
+    if (!c.goNode || c.name.includes('.')) continue;
+    const key = `${c.fromNodeId}|${c.name}`;
+    const group = groups.get(key);
+    if (group) group.push(c);
+    else groups.set(key, [c]);
+  }
+  const sites = new Map<C, GoFnRefSite>();
+  const units = new Map<number, SyntaxNode>();
+  const names = new Set<string>();
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+    for (const c of group) {
+      const site = goFnRefSite(c.goNode!);
+      if (!site.unit) continue;
+      sites.set(c, site);
+      units.set(site.unit.id, site.unit);
+      names.add(c.name);
+    }
+  }
+  const out = new Map<C, number>();
+  if (units.size === 0) return out;
+  const bound = goLocalBindings(units.values(), names, source);
+  for (const [c, site] of sites) {
+    if (bound.has(`${site.unit!.id}|${c.name}`)) out.set(c, site.scope);
+  }
+  return out;
 }

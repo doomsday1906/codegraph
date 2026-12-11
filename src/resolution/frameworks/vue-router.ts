@@ -65,6 +65,7 @@ import {
 } from './expo-router';
 import { destinationsForHref } from './nextjs';
 import { resolveImportPath } from '../import-resolver';
+import { lineAt } from '../synth-utils';
 
 const ROUTE_LANGUAGES: readonly Language[] = ['typescript', 'javascript', 'vue'];
 
@@ -139,7 +140,7 @@ export function parseVueRoutes(content: string, filePath = ''): VueRouteEntry[] 
   const out: VueRouteEntry[] = [];
   const seen = new Set<string>();
   const walked = new Set<number>();
-  const lineOf = (at: number) => safe.slice(0, at).split('\n').length;
+  const lineOf = (at: number) => lineAt(safe, at);
 
   const visit = (obj: { start: number; end: number }, prefix: string | null, layouts: VueLayout[], depth: number): void => {
     const fields = readFields(safe, obj.start, obj.end);
@@ -243,6 +244,11 @@ function isNuxtPage(node: Node): boolean {
   );
 }
 
+/** True for a route the table holds: a config route or a Nuxt page, at an absolute path. */
+function inVueTable(node: Node): boolean {
+  return (isVueConfigRoute(node) || isNuxtPage(node)) && node.name.startsWith('/');
+}
+
 const tables = new WeakMap<ResolutionContext, VueRouteTable>();
 
 export function vueRouteTable(context: ResolutionContext): VueRouteTable {
@@ -257,12 +263,10 @@ export function vueRouteTable(context: ResolutionContext): VueRouteTable {
     return t;
   };
   for (const node of all) {
-    const config = isVueConfigRoute(node);
-    if (!config && !isNuxtPage(node)) continue;
-    if (!node.name.startsWith('/')) continue;
+    if (!inVueTable(node)) continue;
     const root = appRootFor(node.filePath);
     addRouteTo(tableAt(root), node.name, node);
-    if (config) {
+    if (isVueConfigRoute(node)) {
       const group = configFiles.get(node.filePath);
       if (group) group.nodes.push(node);
       else configFiles.set(node.filePath, { root, nodes: [node] });
@@ -412,6 +416,12 @@ export const vueRouterResolver: FrameworkResolver = {
     return NAV_CALL.test(name) || name.startsWith('import:') || name.startsWith('layout:');
   },
 
+  navigation: {
+    tails: ['push', 'replace', 'navigateTo'],
+    // A call matches against the table of the app its file is in.
+    scope: (route) => (inVueTable(route) ? [appRootFor(route.filePath)] : null),
+  },
+
   extract(filePath: string, content: string): FrameworkExtractionResult {
     const entries = parseVueRoutes(content, filePath);
     if (entries.length === 0) return { nodes: [], references: [] };
@@ -526,7 +536,10 @@ export const vueRouterResolver: FrameworkResolver = {
     if (!href) return null;
     // Every arm of a conditional destination is somewhere this call goes; the
     // first is this reference's resolution and the rest ride as `alsoTargets`.
-    const targets = destinationsForHref(href, routes);
+    // An arm that is no path of the app — an absolute URL, which Nuxt's
+    // `navigateTo(url, { external: true })` leaves the app for — opens none of
+    // its routes, as `<NuxtLink to>` is read (vue-router-synthesizer).
+    const targets = destinationsForHref(href, routes).filter((t) => t.href.path.startsWith('/'));
     const target = targets[0];
     if (!target) return null;
     return {

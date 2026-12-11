@@ -42,20 +42,16 @@ impl Variant {
         }
     }
     /// TS-family (typescript/tsx): type annotations, interfaces, enums,
-    /// aliases, visibility, isStatic. The JS family lacks all of those hooks.
+    /// aliases, visibility. The JS family lacks all of those hooks.
     fn is_ts(self) -> bool {
         matches!(self, Variant::Typescript | Variant::Tsx)
-    }
-    /// VALUE_REF_LANGS includes typescript/tsx/javascript but NOT jsx.
-    fn value_refs(self) -> bool {
-        !matches!(self, Variant::Jsx)
     }
 }
 
 /// typescriptExtractor.methodTypes / javascriptExtractor.methodTypes.
 fn is_method_type(v: Variant, kind: &str) -> bool {
     kind == "method_definition"
-        || (v.is_ts() && matches!(kind, "public_field_definition" | "method_signature"))
+        || (v.is_ts() && matches!(kind, "public_field_definition" | "method_signature" | "abstract_method_signature"))
         || (!v.is_ts() && kind == "field_definition")
 }
 
@@ -78,7 +74,7 @@ fn is_property_type(v: Variant, kind: &str) -> bool {
 /// `function stop` beside the real `Handle::stop`. Mirrors the TS extractor's
 /// SIGNATURE_METHOD_NODE_TYPES (extraction/tree-sitter.ts).
 fn is_signature_method_type(kind: &str) -> bool {
-    kind == "method_signature"
+    matches!(kind, "method_signature" | "abstract_method_signature")
 }
 
 fn is_function_type(kind: &str) -> bool {
@@ -86,7 +82,16 @@ fn is_function_type(kind: &str) -> bool {
 }
 
 fn is_class_type(v: Variant, kind: &str) -> bool {
-    kind == "class_declaration" || (v.is_ts() && kind == "abstract_class_declaration")
+    kind == "class_declaration" || kind == "class" || (v.is_ts() && kind == "abstract_class_declaration")
+}
+
+/// Whether `node` is a class to extract: a class declaration, or a class
+/// expression (`class`) with a name, `register(class Widget extends Base
+/// {…})` (#2499); an anonymous one is passed over. Mirrors
+/// TreeSitterExtractor.isClassTypeNode.
+fn is_class_node(v: Variant, node: Node) -> bool {
+    let kind = node.kind();
+    is_class_type(v, kind) && (kind != "class" || node.child_by_field_name("name").is_some())
 }
 
 fn is_variable_type(kind: &str) -> bool {
@@ -136,6 +141,130 @@ fn is_vue_collection_name(name: &str) -> bool {
     matches!(name, "actions" | "mutations" | "getters")
 }
 
+/// OBJECT_MEMBER_FUNCTION_TYPES (tree-sitter.ts, #2300): the function values an
+/// owned object literal's member can hold.
+fn is_object_member_function(kind: &str) -> bool {
+    matches!(kind, "arrow_function" | "function_expression" | "generator_function")
+}
+
+/// STATIC_OBJECT_KEY_TYPES (tree-sitter.ts, #2300): keys that name a member — a
+/// computed `[expr]` key names nothing static.
+fn is_static_object_key(kind: &str) -> bool {
+    matches!(kind, "property_identifier" | "string" | "number")
+}
+
+/// OBJECT_DATA_MEMBER_* (tree-sitter.ts, #3408): how deep a named literal's
+/// data members are followed (a bound on the recursion, nothing a person
+/// writes), and how much of a member's value its signature shows.
+const OBJECT_DATA_MEMBER_MAX_DEPTH: usize = 32;
+const OBJECT_DATA_MEMBER_VALUE_CHARS: usize = 60;
+
+/// INIT_SIGNATURE_CHARS (tree-sitter-helpers.ts): as much of an initializer as its
+/// owner's signature shows, in UTF-16 units. The members of a longer literal
+/// are listed for the owner by name.
+const INIT_SIGNATURE_CHARS: usize = 100;
+
+/// A member that holds the literal a documented member was found in, and has
+/// no node until one is (walk_object_data_members).
+struct DataMemberHolder<'t> {
+    member: Node<'t>,
+    name: String,
+    made: bool,
+}
+
+/// ObjectMemberList (tree-sitter.ts): the members being listed for one owner,
+/// as the two strings src/search/object-member-names.ts describes, built in
+/// place. `line` is the last listed member's.
+#[derive(Default)]
+struct ObjectMemberList {
+    names: String,
+    lines: String,
+    line: u32,
+}
+
+impl ObjectMemberList {
+    /// A token of `names`, after a space unless it is the first.
+    fn push_token(&mut self, token: &str) {
+        if !self.names.is_empty() {
+            self.names.push(' ');
+        }
+        self.names.push_str(token);
+    }
+}
+
+/// `Number.prototype.toString(36)` of a line count.
+fn push_base36(out: &mut String, mut n: u32) {
+    let mut digits = [0u8; 7];
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b"0123456789abcdefghijklmnopqrstuvwxyz"[(n % 36) as usize];
+        n /= 36;
+        if n == 0 {
+            break;
+        }
+    }
+    out.push_str(std::str::from_utf8(&digits[at..]).unwrap_or("0"));
+}
+
+/// objectKeyName (tree-sitter.ts) without the copy: `text` less one leading
+/// and one trailing quote character (`'`, `"`, or backtick).
+fn object_key_name_of(text: &str) -> &str {
+    let is_quote = |b: u8| b == b'\'' || b == b'"' || b == b'`';
+    let bytes = text.as_bytes();
+    let from = usize::from(bytes.first().is_some_and(|&b| is_quote(b)));
+    let to = bytes.len() - usize::from(bytes.len() > from && bytes.last().is_some_and(|&b| is_quote(b)));
+    &text[from..to]
+}
+
+/// indexedMemberName (object-member-names.ts): `name` with a `.` before each
+/// word a capital begins, `apiBaseUrl` → `api.Base.Url`, `HTMLParser` →
+/// `HTML.Parser`. ASCII, as every listed name is (is_data_member_name).
+fn push_indexed_member_name(out: &mut String, name: &str) {
+    let bytes = name.as_bytes();
+    let mut from = 0;
+    for i in 1..bytes.len() {
+        if !bytes[i].is_ascii_uppercase() {
+            continue;
+        }
+        let before = bytes[i - 1];
+        let after_lower_or_digit = before.is_ascii_lowercase() || before.is_ascii_digit();
+        let ends_run = before.is_ascii_uppercase() && bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase);
+        if after_lower_or_digit || ends_run {
+            out.push_str(&name[from..i]);
+            out.push('.');
+            from = i;
+        }
+    }
+    out.push_str(&name[from..]);
+}
+
+/// OBJECT_DATA_MEMBER_NAME (tree-sitter.ts, #3408): a key that reads as a name,
+/// `/^[A-Za-z_$][A-Za-z0-9_$]*$/` — `timeoutMs`, `'timeout_ms'`; not `'en-US'`,
+/// `'/checkout'` or `42`.
+fn is_data_member_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    match bytes.next() {
+        Some(b) if b.is_ascii_alphabetic() || b == b'_' || b == b'$' => {}
+        _ => return false,
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+}
+
+/// HOST_GLOBAL_ROOTS (tree-sitter.ts, #2300): `window.App = {…}` defines the
+/// global `App`. (`self` is usually `var self = this` in page code, not the global.)
+fn is_host_global_root(name: &str) -> bool {
+    matches!(name, "window" | "globalThis")
+}
+
+/// SFC_SCRIPT_HOST_FILE (tree-sitter.ts, #3393): a single-file component, whose
+/// script blocks the TS extractor reads under the component's own path. The
+/// kernel is never handed one; the check keeps the two readings the same.
+fn is_sfc_script_host(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".vue") || lower.ends_with(".svelte") || lower.ends_with(".astro")
+}
+
 /// One scope-stack entry (TS keeps node IDs; rows are our equivalent).
 struct Scope {
     row: u32,
@@ -153,6 +282,9 @@ struct Extra {
     is_async: Option<bool>,
     is_static: Option<bool>,
     qualified_name: Option<String>,
+    /// Never a value-read target: a local, or an object hung on a dotted path
+    /// (createNode's `valueTarget = false`, #2300).
+    not_value_target: bool,
 }
 
 struct ValueScope<'t> {
@@ -165,7 +297,7 @@ pub struct Walker<'t> {
     src: &'t str,
     file_path: &'t str,
     variant: Variant,
-    line_starts: Vec<usize>,
+    line_starts: util::LineStarts,
     arena: Arena,
     node_id_allocator: ids::NodeIdAllocator,
     tables: Tables,
@@ -185,6 +317,33 @@ pub struct Walker<'t> {
     fs_value_counts: HashMap<String, u32>,
     value_scopes: Vec<ValueScope<'t>>,
     vue_store_file: Option<bool>,
+    /// An object literal hung on a path (`window.App = {…}`) is qualified by
+    /// the path, and so is what it holds (#2300): row → that qualified name.
+    /// Mirrors TreeSitterExtractor.objectPathOwners.
+    object_path_owners: HashMap<u32, String>,
+    /// ownsObjectLiterals: false for a generated or minified bundle (#2300).
+    owns_objects: bool,
+    /// commentMarks (tree-sitter.ts, #3408): every byte offset where a comment
+    /// could begin, in order, read from the source the first time a literal asks.
+    comment_marks: std::cell::OnceCell<Vec<u32>>,
+    /// The grammar's ids for a pair's `key` and `value` fields, looked up once:
+    /// walk_object_data_members asks every member of every listed literal for
+    /// both, and a lookup by name finds the id again each time.
+    pair_fields: std::cell::OnceCell<(u16, u16)>,
+    /// fileMemberList (tree-sitter.ts): the members the file lists for the
+    /// values no declaration holds, written onto its row when the walk ends.
+    file_member_list: Option<ObjectMemberList>,
+    /// The functions and classes each scope declares, by (scope row, name):
+    /// what a `Ctor.prototype.m = function () {…}` or `Ctor.m = function () {…}`
+    /// written in that scope hangs its method on (#2966). Mirrors
+    /// TreeSitterExtractor.scopeDeclarations.
+    scope_declarations: HashMap<(u32, String), (u32, &'static str)>,
+    /// The function of a `module.exports = {…}` member being extracted: the
+    /// module exports it (#2966). Mirrors TreeSitterExtractor.exportedMemberFn.
+    exported_member_fn: Option<usize>,
+    /// The names a later statement exports, read from the source the first
+    /// time one is asked for. See `is_exported_later`.
+    later_exports: std::cell::OnceCell<HashSet<&'t str>>,
 }
 
 const MAX_VALUE_REF_NODES: usize = 20_000;
@@ -200,9 +359,7 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language({language}) failed: {e}"))?;
-    let tree = parser
-        .parse(source, None)
-        .ok_or_else(|| "parser returned null tree".to_string())?;
+    let tree = crate::parse_budget::parse(&mut parser, source)?;
 
     // Files with parse ERRORS defer to the wasm extractor (the `defer:` prefix
     // tells the TS side this is expected routing, not a malfunction). Reason:
@@ -234,6 +391,14 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
         fs_value_counts: HashMap::new(),
         value_scopes: Vec::new(),
         vue_store_file: None,
+        object_path_owners: HashMap::new(),
+        owns_objects: !util::is_generated_file(file_path) && !util::is_minified_content(file_path, source),
+        comment_marks: std::cell::OnceCell::new(),
+        pair_fields: std::cell::OnceCell::new(),
+        file_member_list: None,
+        scope_declarations: HashMap::new(),
+        exported_member_fn: None,
+        later_exports: std::cell::OnceCell::new(),
     };
 
     // File node (TreeSitterExtractor.extract): id `file:<path>`, endLine =
@@ -271,6 +436,9 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
     // End-of-file passes, in the TS extract() order.
     w.flush_fn_ref_candidates();
     w.flush_value_refs(tree.root_node());
+    if let Some(list) = w.file_member_list.take().filter(|list| !list.names.is_empty()) {
+        w.set_object_members(0, &list);
+    }
     w.stack.pop();
 
     let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -352,6 +520,7 @@ impl<'t> Walker<'t> {
         let start_line = self.line_of(node);
         let column = self.col_of(node);
         let id = self.node_id_allocator.generate(self.file_path, kind, name, start_line, column);
+        let value_target = !extra.not_value_target;
 
         // endLine body extension: resolveBody only (TS/JS: function-valued
         // class fields whose body nests in the arrow / HOF-wrapped arrow).
@@ -369,6 +538,13 @@ impl<'t> Walker<'t> {
         let qualified = extra.qualified_name.unwrap_or_else(|| {
             let mut parts: Vec<&str> = Vec::new();
             for s in &self.stack {
+                // A path-hung object literal qualifies what it holds by its
+                // path (`window.App::init`), which carries its own scope.
+                if let Some(path) = self.object_path_owners.get(&s.row) {
+                    parts.clear();
+                    parts.push(path);
+                    continue;
+                }
                 if s.kind != "file" {
                     parts.push(&s.name);
                 }
@@ -429,23 +605,24 @@ impl<'t> Walker<'t> {
             source_id_str: NONE_STR,
             target_id_str: NONE_STR,
         });
+        if kind == "function" || kind == "class" {
+            self.scope_declarations.insert((parent_row, name.to_string()), (row, kind));
+        }
 
         self.node_ids.push(id);
         if kind == "function" || kind == "method" {
             self.defined_fn_names.insert(name.to_string());
         }
-        self.capture_value_ref_scope(kind, name, row, node);
+        self.capture_value_ref_scope(kind, name, row, node, value_target);
         Some(row)
     }
 
     // --- value references (captureValueRefScope / flushValueRefs) --------------
 
-    fn capture_value_ref_scope(&mut self, kind: &'static str, name: &str, row: u32, node: Node<'t>) {
-        if !self.variant.value_refs() {
-            return;
-        }
+    fn capture_value_ref_scope(&mut self, kind: &'static str, name: &str, row: u32, node: Node<'t>, value_target: bool) {
         let target_kind_ok = kind == "constant" || kind == "variable";
-        if target_kind_ok
+        if value_target
+            && target_kind_ok
             && util::utf16_len(name) >= 3
             && util::has_upper_or_underscore().is_match(name)
         {
@@ -459,7 +636,9 @@ impl<'t> Walker<'t> {
                 *self.fs_value_counts.entry(name.to_string()).or_insert(0) += 1;
             }
         }
-        if matches!(kind, "function" | "method" | "constant" | "variable") {
+        // A React wrapper component reads values as a constant's declaration
+        // does (`${BaseMenuItemCSS}` in a styled template).
+        if matches!(kind, "function" | "method" | "constant" | "variable" | "component") {
             self.value_scopes.push(ValueScope { row, node, name: name.to_string() });
         }
     }
@@ -468,7 +647,7 @@ impl<'t> Walker<'t> {
         let scopes = std::mem::take(&mut self.value_scopes);
         let mut targets = std::mem::take(&mut self.fs_values);
         let counts = std::mem::take(&mut self.fs_value_counts);
-        if !self.variant.value_refs() || std::env::var("CODEGRAPH_VALUE_REFS").as_deref() == Ok("0") {
+        if std::env::var("CODEGRAPH_VALUE_REFS").as_deref() == Ok("0") {
             return;
         }
         if targets.is_empty() || scopes.is_empty() || util::is_generated_file(self.file_path) {
@@ -497,10 +676,8 @@ impl<'t> Walker<'t> {
                     }
                 }
             }
-            for i in 0..n.named_child_count() {
-                if let Some(c) = n.named_child(i) {
-                    dstack.push(c);
-                }
+            for c in n.named_children(&mut n.walk()) {
+                dstack.push(c);
             }
         }
         let shadowed: Vec<String> = decl_counts
@@ -551,10 +728,8 @@ impl<'t> Walker<'t> {
                         }
                     }
                 }
-                for i in 0..n.named_child_count() {
-                    if let Some(c) = n.named_child(i) {
-                        stack.push(c);
-                    }
+                for c in n.named_children(&mut n.walk()) {
+                    stack.push(c);
                 }
             }
         }
@@ -574,9 +749,13 @@ impl<'t> Walker<'t> {
     }
 
     /// scanFnRefSubtree: capture-only walk of subtrees the main walkers skip.
-    fn scan_fn_ref_subtree(&mut self, node: Node<'t>, depth: u32) {
+    /// `walked`: subtrees a body walk has already been through.
+    fn scan_fn_ref_subtree(&mut self, node: Node<'t>, depth: u32, walked: Option<&HashSet<usize>>) {
         stack_guard!();
         if depth > 12 {
+            return;
+        }
+        if walked.map(|w| w.contains(&node.id())).unwrap_or(false) {
             return;
         }
         let kind = node.kind();
@@ -586,10 +765,8 @@ impl<'t> Walker<'t> {
             return;
         }
         self.maybe_capture_fn_refs(node);
-        for i in 0..node.named_child_count() {
-            if let Some(c) = node.named_child(i) {
-                self.scan_fn_ref_subtree(c, depth + 1);
-            }
+        for c in node.named_children(&mut node.walk()) {
+            self.scan_fn_ref_subtree(c, depth + 1, walked);
         }
     }
 
@@ -640,11 +817,22 @@ impl<'t> Walker<'t> {
         // Function-as-value capture — independent of the dispatch ladder.
         self.maybe_capture_fn_refs(node);
 
+        // `window.App = {…}` / `App.utils = {…}`: the object's functions are
+        // the path's members (#2300). Its whole subtree is handled there.
+        if kind == "assignment_expression" && self.extract_assigned_object_owner(node, true) {
+            return;
+        }
+
         if is_function_type(kind) {
             // (the isInsideClassLike + methodTypes overlap is Python/Ruby-only)
             self.extract_function(node, None);
             skip_children = true;
-        } else if is_class_type(self.variant, kind) {
+        } else if kind == "function_signature" && self.variant.is_ts() && is_ambient_function_signature(node, self.file_path) {
+            // A bodiless function that no implementation follows: a
+            // `declare function`, a function in a `declare module` body or a `.d.ts`.
+            self.extract_function(node, None);
+            skip_children = true;
+        } else if is_class_node(self.variant, node) {
             self.extract_class(node);
             skip_children = true;
         } else if is_method_type(self.variant, kind)
@@ -652,12 +840,16 @@ impl<'t> Walker<'t> {
         {
             if classify_ts_class_member(node) == Member::Property {
                 let prop = self.extract_property(node);
+                // The initializer walked under the property took its own
+                // candidates; the scan covers the rest of the field.
+                let mut walked: Option<HashSet<usize>> = None;
                 if let (Some((row, name)), Some(value)) = (prop, node.child_by_field_name("value")) {
                     self.stack.push(Scope { row, kind: "property", name });
                     self.visit_function_body(value);
                     self.stack.pop();
+                    walked = Some(HashSet::from([value.id()]));
                 }
-                self.scan_fn_ref_subtree(node, 0);
+                self.scan_fn_ref_subtree(node, 0, walked.as_ref());
             } else {
                 self.extract_method(node);
             }
@@ -671,22 +863,24 @@ impl<'t> Walker<'t> {
         } else if self.variant.is_ts() && kind == "type_alias_declaration" {
             skip_children = self.extract_type_alias(node);
         } else if is_variable_type(kind) && !self.inside_class_like() {
-            self.extract_variable(node);
-            self.scan_fn_ref_subtree(node, 0);
+            // An initializer extract_variable walked under the symbol it
+            // declares (a constant's, a component wrapper's) captured its own
+            // candidates; the scan skips it.
+            let walked = self.extract_variable(node);
+            self.scan_fn_ref_subtree(node, 0, walked.as_ref());
             skip_children = true;
         } else if kind == "import_statement" {
             self.extract_import(node);
         } else if kind == "export_statement" && node.child_by_field_name("source").is_some() {
-            // Re-export: `export { X } from './y'`.
+            // Re-export: `export { X } from './y'`, `export * from './y'`. It
+            // imports the module as `import … from` does (an import node and a
+            // reference to the module), then links each re-exported name.
+            self.extract_import(node);
             self.emit_re_export_refs(node);
-        } else if kind == "export_statement" && self.looks_like_vue_store_file() {
-            // Vuex MODULE default export (`export default { actions: {…} }`).
-            if let Some(exported) = node.child_by_field_name("value") {
-                if matches!(exported.kind(), "object" | "object_expression") {
-                    self.extract_store_collection_methods(exported);
-                    skip_children = true;
-                }
-            }
+        } else if kind == "export_statement" && self.extract_default_export_object(node) {
+            // `export default { … }`: a Vuex module, or any other object with
+            // function members (#3393).
+            skip_children = true;
         } else if kind == "call_expression" {
             self.extract_call(node);
         } else if kind == "new_expression" {
@@ -705,15 +899,13 @@ impl<'t> Walker<'t> {
             // says which member wants the type, where `Api → PageId` only said
             // the file did.
             self.extract_property(node);
-            self.scan_fn_ref_subtree(node, 0);
+            self.scan_fn_ref_subtree(node, 0, None);
             skip_children = true;
         }
 
         if !skip_children {
-            for i in 0..node.named_child_count() {
-                if let Some(c) = node.named_child(i) {
-                    self.visit_node(c);
-                }
+            for c in node.named_children(&mut node.walk()) {
+                self.visit_node(c);
             }
         }
     }
@@ -728,6 +920,16 @@ impl<'t> Walker<'t> {
         stack_guard!();
         let kind = node.kind();
         self.maybe_capture_fn_refs(node);
+
+        // A named object literal in a body (an IIFE's `const App = {…}`) owns
+        // its function members as one at module scope does, and so does
+        // `window.App = {…}` written in here (#2300). Each handles its subtree.
+        if kind == "variable_declarator" && self.extract_local_object_owner(node) {
+            return;
+        }
+        if kind == "assignment_expression" && self.extract_assigned_object_owner(node, false) {
+            return;
+        }
 
         if kind == "call_expression" {
             self.extract_call(node);
@@ -769,9 +971,20 @@ impl<'t> Walker<'t> {
                 self.extract_function(node, None);
                 return;
             }
+            // `Ctor.prototype.m = function () {…}` in a body — a module
+            // wrapper, a factory — is a method of the constructor declared
+            // beside it (#2966). Mirrors TreeSitterExtractor's visitFunctionBody.
+            let constructor_member = node
+                .parent()
+                .filter(|p| p.kind() == "assignment_expression")
+                .is_some_and(|assignment| self.constructor_member(assignment, node).is_some());
+            if constructor_member {
+                self.extract_function(node, None);
+                return;
+            }
         }
 
-        if is_class_type(self.variant, kind) {
+        if is_class_node(self.variant, node) {
             self.extract_class(node);
             return;
         }
@@ -784,10 +997,8 @@ impl<'t> Walker<'t> {
             return;
         }
 
-        for i in 0..node.named_child_count() {
-            if let Some(c) = node.named_child(i) {
-                self.visit_for_calls_and_structure(c);
-            }
+        for c in node.named_children(&mut node.walk()) {
+            self.visit_for_calls_and_structure(c);
         }
     }
 
@@ -932,11 +1143,9 @@ impl<'t> Walker<'t> {
         if matches!(node.kind(), "arrow_function" | "function_expression" | "generator_function") {
             return "<anonymous>".to_string();
         }
-        for i in 0..node.named_child_count() {
-            if let Some(c) = node.named_child(i) {
-                if matches!(c.kind(), "identifier" | "type_identifier" | "simple_identifier" | "constant") {
-                    return self.text(c).to_string();
-                }
+        for c in node.named_children(&mut node.walk()) {
+            if matches!(c.kind(), "identifier" | "type_identifier" | "simple_identifier" | "constant") {
+                return self.text(c).to_string();
             }
         }
         "<anonymous>".to_string()
@@ -976,7 +1185,8 @@ impl<'t> Walker<'t> {
         None
     }
 
-    /// isExported: walk the parent chain for an export_statement.
+    /// isExported: walk the parent chain for an export_statement, then ask
+    /// whether a `declare module '…'` / `declare global` body exports it.
     fn is_exported(&self, node: Node) -> bool {
         let mut cur = node.parent();
         while let Some(p) = cur {
@@ -985,15 +1195,13 @@ impl<'t> Walker<'t> {
             }
             cur = p.parent();
         }
-        false
+        is_ambient_export(node)
     }
 
     fn has_keyword_child(&self, node: Node, kw: &str) -> bool {
-        for i in 0..node.child_count() {
-            if let Some(c) = node.child(i) {
-                if c.kind() == kw {
-                    return true;
-                }
+        for c in node.children(&mut node.walk()) {
+            if c.kind() == kw {
+                return true;
             }
         }
         false
@@ -1003,13 +1211,10 @@ impl<'t> Walker<'t> {
         self.has_keyword_child(node, "async")
     }
 
-    /// TS has an isStatic hook; JS does not (None = field absent).
+    /// A member's own `static` keyword: the isStatic hook TS and JS share
+    /// (hasStaticModifier, #2761).
     fn is_static(&self, node: Node) -> Option<bool> {
-        if self.variant.is_ts() {
-            Some(self.has_keyword_child(node, "static"))
-        } else {
-            None
-        }
+        Some(self.has_keyword_child(node, "static"))
     }
 
     fn is_const_decl(&self, node: Node) -> bool {
@@ -1031,18 +1236,15 @@ fn classify_ts_class_member(node: Node) -> Member {
     if !matches!(node.kind(), "public_field_definition" | "field_definition") {
         return Member::Method;
     }
-    for i in 0..node.named_child_count() {
-        let Some(child) = node.named_child(i) else { continue };
+    for child in node.named_children(&mut node.walk()) {
         if matches!(child.kind(), "arrow_function" | "function_expression") {
             return Member::Method;
         }
         if child.kind() == "call_expression" {
             if let Some(args) = child.child_by_field_name("arguments") {
-                for j in 0..args.named_child_count() {
-                    if let Some(arg) = args.named_child(j) {
-                        if matches!(arg.kind(), "arrow_function" | "function_expression") {
-                            return Member::Method;
-                        }
+                for arg in args.named_children(&mut args.walk()) {
+                    if matches!(arg.kind(), "arrow_function" | "function_expression") {
+                        return Member::Method;
                     }
                 }
             }
@@ -1064,11 +1266,9 @@ fn resolve_field_body(node: Node) -> Option<Node> {
         }
         if child.kind() == "call_expression" {
             if let Some(args) = child.child_by_field_name("arguments") {
-                for j in 0..args.named_child_count() {
-                    if let Some(arg) = args.named_child(j) {
-                        if matches!(arg.kind(), "arrow_function" | "function_expression") {
-                            return arg.child_by_field_name("body");
-                        }
+                for arg in args.named_children(&mut args.walk()) {
+                    if matches!(arg.kind(), "arrow_function" | "function_expression") {
+                        return arg.child_by_field_name("body");
                     }
                 }
             }
@@ -1080,6 +1280,77 @@ fn resolve_field_body(node: Node) -> Option<Node> {
 /// resolveBody ?? getChildByField(node, 'body') — the body-walk resolution.
 fn body_of(node: Node) -> Option<Node> {
     resolve_field_body(node).or_else(|| node.child_by_field_name("body"))
+}
+
+/// isAmbientExport (languages/typescript.ts): declared in a `declare module
+/// 'x' { … }` or `declare global { … }` body, which TypeScript exports without
+/// an `export` keyword unless the body holds an export declaration of its own.
+fn is_ambient_export(node: Node) -> bool {
+    let mut cur = node.parent();
+    while let Some(p) = cur {
+        if p.kind() == "statement_block" && has_export_declaration(p) {
+            return false;
+        }
+        if p.kind() == "ambient_declaration" {
+            // `declare global` is the keyword and a bare block, with no field names.
+            for i in 0..p.child_count() {
+                if p.child(i).is_some_and(|c| c.kind() == "global") {
+                    return true;
+                }
+            }
+            if let Some(declared) = p.named_child(0) {
+                if declared.kind() == "module"
+                    && declared.child_by_field_name("name").is_some_and(|n| n.kind() == "string")
+                {
+                    return true;
+                }
+            }
+        }
+        cur = p.parent();
+    }
+    false
+}
+
+/// isAmbientFunctionSignature (languages/typescript.ts): a bodiless
+/// `function_signature` that is a function's declaration, not an overload of
+/// an implementation that follows it — a `declare function`, one in a
+/// `declare global` body, a declaration file's (`.d.ts`, `.d.mts`, `.d.cts`)
+/// own, and one a declaration file's `declare module 'x'` body declares.
+/// Never a namespace's (`declare namespace`, `module Foo {}`), nor one in an
+/// ordinary module file's `declare module` body, an augmentation.
+fn is_ambient_function_signature(node: Node, file_path: &str) -> bool {
+    if node.kind() != "function_signature" {
+        return false;
+    }
+    let lower = file_path.to_ascii_lowercase();
+    let declaration_file = lower.ends_with(".d.ts") || lower.ends_with(".d.mts") || lower.ends_with(".d.cts");
+    let mut ambient = false;
+    let mut cur = node.parent();
+    while let Some(p) = cur {
+        match p.kind() {
+            "internal_module" => return false,
+            // `declare module 'x'`; `module Foo {}` is a namespace.
+            "module" => {
+                return declaration_file
+                    && p.child_by_field_name("name").is_some_and(|n| n.kind() == "string");
+            }
+            "ambient_declaration" => ambient = true,
+            _ => {}
+        }
+        cur = p.parent();
+    }
+    ambient || declaration_file
+}
+
+/// hasExportDeclaration: a statement that exports by name or by assignment
+/// (`export {…}`, `export =`, `export default x`), not by declaring.
+fn has_export_declaration(block: Node) -> bool {
+    for statement in block.named_children(&mut block.walk()) {
+        if statement.kind() == "export_statement" && statement.child_by_field_name("declaration").is_none() {
+            return true;
+        }
+    }
+    false
 }
 
 fn opt_str(arena: &mut Arena, s: Option<&str>) -> StrRef {

@@ -14,6 +14,10 @@
 //!  - cpp namespace prefix stack (#1291): named `namespace a::b {` pushes the
 //!    name AS WRITTEN onto the qualifiedName prefix; anonymous falls through.
 //!    No namespace NODE is minted (#1093 crowd-out).
+//!  - cpp brace scopes (brace_scopes.rs): when the tree has errors, each node
+//!    is walked in the namespaces, and at declaration level the classes, the
+//!    source's braces put it in, not the tree's (error recovery closes scopes
+//!    at the wrong `}`). Only the error-extract hatch reaches it here.
 //!  - out-of-line `Cls::method` defs: name = LAST `::` segment of the
 //!    declarator's qualified_identifier (BFS that skips parameter_list +
 //!    trailing_return_type), receiver = the template-stripped qualifier,
@@ -33,11 +37,17 @@
 //!    (loses uninit scalars by design); cpp declarations instead take the TS
 //!    GENERIC fallback (direct identifier children only → `int x;` extracts,
 //!    `int x = 5;` does not — bug-for-bug).
-//!  - inheritance quirk: extractInheritance recurses into
-//!    field_declaration_list, where a field_declaration with no DIRECT
-//!    field_identifier child (pointer/array/method members) but a direct
-//!    type_identifier emits an `extends` ref to that type (the Go-embedding
-//!    branch matching c/cpp shapes). Kept: the parity gate pins today's graph.
+//!  - a class/struct/union/enum defined in a declaration's `type`
+//!    (`struct Foo { … } foo;`) is walked before the variables — in C, and in
+//!    C++ unless the tree has errors and no brace scopes (walkDeclaredTypes);
+//!    an unnamed one takes the name of the first declarator identifier
+//!    (`static struct { … } SPT;` → `SPT`, in function bodies too), and the
+//!    comment above the declaration is its docstring (c/cpp
+//!    getDeclarationWrapper).
+//!  - the types a class's members are declared with (cMemberTypeNames) and an
+//!    alias's (cAliasTypeNames) are `references` from the class or alias,
+//!    written on the name: fields mint no nodes. An unnamed member type's
+//!    members are its holder's.
 //!  - static-member/value-read pass (cpp only): `field_expression` is in
 //!    MEMBER_ACCESS_TYPES (listed for Scala, same node kind in cpp), so
 //!    `Capitalized.member` / `Capitalized->member` VALUE reads emit
@@ -76,14 +86,26 @@ use crate::docstring::preceding_docstring;
 use crate::ids;
 use crate::textutil as util;
 use regex::Regex;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 use tree_sitter::{Node, Parser};
+
+mod brace_scopes;
+use brace_scopes::{BraceScopes, NestedIntervals};
 
 const MAX_VALUE_REF_NODES: usize = 20_000;
 
 // --- compiled regexes (JS \w/\s spelled as ASCII classes for parity) ---------
 
+/// C_STANDARD_TYPE_NAME (languages/c-cpp.ts).
+fn c_standard_type_name_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^(?:(?:::\s*)?std\s*::|(?:_Bool|_Complex|wchar_t|char(?:8|16|32)_t|u?intmax_t|u?int_(?:least|fast)\d+_t|max_align_t|nullptr_t)$)")
+            .unwrap()
+    })
+}
 /// recoverCppMacroDefinedName: macro-shaped parsed name.
 fn macro_shaped_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -287,10 +309,15 @@ pub enum Variant {
     Cpp,
 }
 
+#[derive(Clone)]
 struct Scope {
     row: u32,
     kind: &'static str,
     name: String,
+    /// The qualified name its members are qualified under in place of the
+    /// scopes around it: a class written in a scope (objectPathOwners in
+    /// tree-sitter.ts, written_scope_qualified_name).
+    qualified: Option<String>,
 }
 
 #[derive(Default)]
@@ -302,6 +329,8 @@ struct Extra {
     is_abstract: Option<bool>,
     return_type: Option<String>,
     qualified_name: Option<String>,
+    /// (endLine, endColumn) in place of the node's own (brace scopes).
+    end: Option<(u32, u32)>,
 }
 
 struct ValueScope<'t> {
@@ -341,7 +370,7 @@ pub struct Walker<'t> {
     src: &'t str,
     file_path: &'t str,
     variant: Variant,
-    line_starts: Vec<usize>,
+    line_starts: util::LineStarts,
     arena: Arena,
     node_id_allocator: ids::NodeIdAllocator,
     tables: Tables,
@@ -358,6 +387,18 @@ pub struct Walker<'t> {
     fs_values: HashMap<String, u32>,
     fs_value_counts: HashMap<String, u32>,
     value_scopes: Vec<ValueScope<'t>>,
+    /// A cpp file whose tree has errors is walked in the scopes its braces
+    /// open (visit_in_brace_scope; only under the error-extract hatch): the
+    /// scan, and the class-like nodes extracted so far by their bodies' braces.
+    brace_scopes: Option<BraceScopes>,
+    class_scopes: NestedIntervals<Scope>,
+    class_scope_rows: HashSet<u32>,
+    /// walkDeclaredTypes (tree-sitter.ts): a class-like type defined in a
+    /// declaration is walked in C, and in C++ unless the tree has errors and
+    /// its braces don't balance (no brace scopes; only under the hatch).
+    walk_declared_types: bool,
+    /// What `visibility_of` found for each parent it was asked about, by the parent's id.
+    visibility_seen: RefCell<HashMap<usize, Option<u8>>>,
 }
 
 pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut, String> {
@@ -372,9 +413,7 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language({language}) failed: {e}"))?;
-    let tree = parser
-        .parse(source, None)
-        .ok_or_else(|| "parser returned null tree".to_string())?;
+    let tree = crate::parse_budget::parse(&mut parser, source)?;
     // Measurement hatch (parity sweeps only — never set in production): skip
     // the defer so the sweep can QUANTIFY how often UTF-8 vs UTF-16 error
     // recovery actually diverges on this language's erroring files.
@@ -383,6 +422,13 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
         return Err("defer: parse tree contains errors — wasm recovery is canonical".to_string());
     }
 
+    let brace_scopes = if variant == Variant::Cpp && tree.root_node().has_error() {
+        brace_scopes::scan(source)
+    } else {
+        None
+    };
+    let walk_declared_types =
+        variant == Variant::C || !tree.root_node().has_error() || brace_scopes.is_some();
     let mut w = Walker {
         src: source,
         file_path,
@@ -402,6 +448,11 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
         fs_values: HashMap::new(),
         fs_value_counts: HashMap::new(),
         value_scopes: Vec::new(),
+        brace_scopes,
+        class_scopes: NestedIntervals::new(),
+        class_scope_rows: HashSet::new(),
+        walk_declared_types,
+        visibility_seen: RefCell::new(HashMap::new()),
     };
 
     let line_count = source.bytes().filter(|b| *b == b'\n').count() as u32 + 1;
@@ -431,7 +482,7 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
     });
     w.nodes_meta.push(NodeMeta { kind: "file", name: base_name.to_string() });
     w.node_ids.push(ids::file_node_id(file_path));
-    w.stack.push(Scope { row: 0, kind: "file", name: base_name.to_string() });
+    w.stack.push(Scope { row: 0, kind: "file", name: base_name.to_string(), qualified: None });
 
     w.visit_node(tree.root_node());
     w.flush_fn_ref_candidates();
@@ -500,13 +551,18 @@ impl<'t> Walker<'t> {
         let column = self.col_of(node);
         let id = self.node_id_allocator.generate(self.file_path, kind, name, start_line, column);
         // (c/cpp define no resolveBody hook, so createNode's endLine extension
-        // for sibling-body grammars never fires — endLine is the node's own.)
-        let end_line = node.end_position().row as u32 + 1;
+        // for sibling-body grammars never fires — endLine is the node's own,
+        // or the `}` of its body in brace scopes.)
+        let (end_line, end_column) =
+            extra.end.unwrap_or_else(|| (node.end_position().row as u32 + 1, self.end_col_of(node)));
 
         let qualified = extra.qualified_name.unwrap_or_else(|| {
             let mut parts: Vec<&str> = self.namespace_prefix.iter().map(|s| s.as_str()).collect();
             for s in &self.stack {
-                if s.kind != "file" {
+                if let Some(q) = &s.qualified {
+                    parts.clear();
+                    parts.push(q);
+                } else if s.kind != "file" {
                     parts.push(&s.name);
                 }
             }
@@ -538,7 +594,7 @@ impl<'t> Walker<'t> {
             start_line,
             end_line,
             start_column: self.col_of(node),
-            end_column: self.end_col_of(node),
+            end_column,
             name: name_ref,
             qualified_name: qn_ref,
             id: id_ref,
@@ -610,6 +666,17 @@ impl<'t> Walker<'t> {
                 return hook;
             }
         }
+        if let Some(name) = self.unnamed_type_variable_name(node) {
+            return name;
+        }
+        if self.variant == Variant::Cpp {
+            if let Some(mut parts) = self.cpp_written_class_parts(node) {
+                return parts.pop().unwrap_or_default();
+            }
+            if let Some(name) = self.cpp_specialized_function_name(node) {
+                return name;
+            }
+        }
         if let Some(name_node) = node.child_by_field_name("declarator") {
             let mut resolved = name_node;
             // Unwrap pointer/reference declarators (`int* f()`, `T& f()`).
@@ -640,26 +707,122 @@ impl<'t> Walker<'t> {
             }
             return self.text(resolved).to_string();
         }
-        for i in 0..node.named_child_count() {
-            if let Some(c) = node.named_child(i) {
-                if matches!(c.kind(), "identifier" | "type_identifier" | "simple_identifier" | "constant") {
-                    return self.text(c).to_string();
-                }
+        for c in node.named_children(&mut node.walk()) {
+            if matches!(c.kind(), "identifier" | "type_identifier" | "simple_identifier" | "constant") {
+                return self.text(c).to_string();
             }
         }
         "<anonymous>".to_string()
     }
 
-    /// extractCppQualifiedMethodName (languages/c-cpp.ts:75).
+    /// cppWrittenClassParts (languages/c-cpp.ts): the `::` segments of a class,
+    /// struct or union name written with a scope, the scope's template
+    /// arguments dropped (`["SkipList", "Node"]` for `struct SkipList<Key,
+    /// Comparator>::Node`). None for a plain name and for a specialization,
+    /// whose innermost name has template arguments.
+    fn cpp_written_class_parts(&self, node: Node) -> Option<Vec<String>> {
+        if !matches!(node.kind(), "class_specifier" | "struct_specifier" | "union_specifier") {
+            return None;
+        }
+        let written = node.child_by_field_name("name")?;
+        if written.kind() != "qualified_identifier" {
+            return None;
+        }
+        let mut innermost = Some(written);
+        while let Some(n) = innermost.filter(|n| n.kind() == "qualified_identifier") {
+            innermost = n.child_by_field_name("name");
+        }
+        if innermost.map(|n| n.kind()) != Some("type_identifier") {
+            return None;
+        }
+        let parts: Vec<String> = strip_cpp_template_args(self.text(written))
+            .split("::")
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        let identifier = |p: &String| {
+            let mut chars = p.chars();
+            chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        };
+        if parts.is_empty() || !parts.iter().all(identifier) {
+            return None;
+        }
+        Some(parts)
+    }
+
+    /// writtenScopeQualifiedName (tree-sitter.ts): a class whose name is
+    /// written in a scope is qualified like an out-of-line method under it.
+    fn written_scope_qualified_name(&self, node: Node, name: &str) -> Option<String> {
+        if self.variant != Variant::Cpp {
+            return None;
+        }
+        let parts = self.cpp_written_class_parts(node)?;
+        if parts.len() < 2 {
+            return None;
+        }
+        Some(self.compose_receiver_qualified_name(&parts[..parts.len() - 1].join("::"), name))
+    }
+
+    /// unnamedTypeVariableName (languages/c-cpp.ts): an unnamed class, struct,
+    /// union or enum defined in a declaration takes the name of the first
+    /// variable the declaration declares (`static struct { … } SPT;` → `SPT`).
+    fn unnamed_type_variable_name(&self, node: Node) -> Option<String> {
+        if node.child_by_field_name("name").is_some() {
+            return None;
+        }
+        let declaration = defining_declaration(node)?;
+        let mut cursor = declaration.walk();
+        let identifier = declaration
+            .children_by_field_name("declarator", &mut cursor)
+            .find_map(c_declarator_identifier)?;
+        Some(self.text(identifier).to_string())
+    }
+
+    /// extractCppQualifiedMethodName (languages/c-cpp.ts): the name the
+    /// declarator's qualified id ends in, an explicit specialization's without
+    /// its template arguments (cppDefinedName).
     fn extract_cpp_qualified_method_name(&self, node: Node) -> Option<String> {
         if let Some(n) = self.recover_cpp_macro_defined_name(node) {
             return Some(n);
         }
         let declarator = node.child_by_field_name("declarator")?;
         let qid = find_declarator_qualified_id(declarator)?;
+        if let Some(name) = cpp_qualified_id_name(qid) {
+            return Some(self.cpp_defined_name(name));
+        }
         let text = self.text(qid).trim();
         let parts: Vec<&str> = text.split("::").filter(|p| !p.is_empty()).collect();
         parts.last().map(|s| s.to_string())
+    }
+
+    /// cppDefinedName (languages/c-cpp.ts): a definition's name node as
+    /// named, a `template_function`'s without its template arguments
+    /// (`ReadPrimitive<int32_t, WireFormatLite::TYPE_INT32>` is `ReadPrimitive`).
+    fn cpp_defined_name(&self, name: Node) -> String {
+        let own = if name.kind() == "template_function" { name.child_by_field_name("name") } else { None };
+        self.text(own.unwrap_or(name)).trim().to_string()
+    }
+
+    /// cppSpecializedFunctionName (languages/c-cpp.ts): the name of a
+    /// function an explicit specialization defines, without its template
+    /// arguments (`Swap` for `template <> void Swap<Foo>(Foo& a, Foo& b)`).
+    fn cpp_specialized_function_name(&self, node: Node) -> Option<String> {
+        if node.kind() != "function_definition" {
+            return None;
+        }
+        let mut declarator = node.child_by_field_name("declarator")?;
+        while matches!(declarator.kind(), "pointer_declarator" | "reference_declarator") {
+            declarator = declarator.child_by_field_name("declarator").or_else(|| declarator.named_child(0))?;
+        }
+        if declarator.kind() != "function_declarator" {
+            return None;
+        }
+        let inner = declarator.child_by_field_name("declarator")?;
+        if inner.kind() != "template_function" {
+            return None;
+        }
+        Some(self.cpp_defined_name(inner))
     }
 
     /// recoverSingleArgMacroDefinedName: only a local macro definition proves
@@ -785,16 +948,32 @@ impl<'t> Walker<'t> {
         Some(name.to_string())
     }
 
-    /// extractCppReceiverType (languages/c-cpp.ts:86).
+    /// extractCppReceiverType (languages/c-cpp.ts): the scopes are what the
+    /// qualified id writes before its name, so a specialization's arguments
+    /// (`ReadPrimitive<int32_t, WireFormatLite::TYPE_INT32>`) are no scope.
     fn receiver_type_of(&self, node: Node) -> Option<String> {
         let declarator = node.child_by_field_name("declarator")?;
         let qid = find_declarator_qualified_id(declarator)?;
-        let text = self.text(qid).trim();
-        let parts: Vec<&str> = text.split("::").filter(|p| !p.is_empty()).collect();
-        if parts.len() <= 1 {
+        let scopes = match cpp_qualified_id_name(qid) {
+            Some(name) => {
+                let written = self.src[qid.start_byte()..name.start_byte()].trim_end();
+                // A `::` the parser supplied in recovery writes nothing: Metal's
+                // `vertex VertexOut vertexShader(…)` reads as `VertexOut::vertexShader`.
+                if !written.ends_with("::") {
+                    return None;
+                }
+                written.to_string()
+            }
+            None => {
+                let parts: Vec<&str> = self.text(qid).trim().split("::").filter(|p| !p.is_empty()).collect();
+                parts[..parts.len().saturating_sub(1)].join("::")
+            }
+        };
+        let parts: Vec<&str> = scopes.split("::").filter(|p| !p.is_empty()).collect();
+        if parts.is_empty() {
             return None;
         }
-        let receiver = strip_cpp_template_args(&parts[..parts.len() - 1].join("::"));
+        let receiver = strip_cpp_template_args(&parts.join("::"));
         if receiver.is_empty() {
             None
         } else {
@@ -811,24 +990,34 @@ impl<'t> Walker<'t> {
     /// cppExtractor.getVisibility: the FIRST access_specifier among the
     /// parent's children decides (document order, not nearest-preceding —
     /// bug-for-bug with the TS loop).
+    ///
+    /// The answer is the parent's, so it is read once for each parent and
+    /// kept: read again for every member, a file of twenty thousand functions
+    /// spent a minute on it, each one reading every sibling it has.
     fn visibility_of(&self, node: Node) -> Option<u8> {
         let parent = node.parent()?;
-        for i in 0..parent.child_count() {
-            let Some(child) = parent.child(i) else { continue };
+        if let Some(known) = self.visibility_seen.borrow().get(&parent.id()) {
+            return *known;
+        }
+        let mut found = None;
+        let mut cursor = parent.walk();
+        for child in parent.children(&mut cursor) {
             if child.kind() == "access_specifier" {
                 let text = self.text(child);
                 if text.contains("public") {
-                    return Some(1);
+                    found = Some(1);
+                } else if text.contains("private") {
+                    found = Some(2);
+                } else if text.contains("protected") {
+                    found = Some(3);
                 }
-                if text.contains("private") {
-                    return Some(2);
-                }
-                if text.contains("protected") {
-                    return Some(3);
+                if found.is_some() {
+                    break;
                 }
             }
         }
-        None
+        self.visibility_seen.borrow_mut().insert(parent.id(), found);
+        found
     }
 
     /// cExtractor.isConst: any named `type_qualifier` child reading "const".
@@ -904,6 +1093,59 @@ impl<'t> Walker<'t> {
     // --- visitNode -----------------------------------------------------------
 
     fn visit_node(&mut self, node: Node<'t>) {
+        if self.brace_scopes.is_some() {
+            self.visit_in_brace_scope(node);
+        } else {
+            self.dispatch_node(node);
+        }
+    }
+
+    /// visitInCppBraceScope: walk `node` in the namespaces and classes its
+    /// source braces put it in (see brace_scopes.rs). The namespaces apply
+    /// everywhere; the enclosing classes only at declaration level, where the
+    /// stack above the file node holds nothing but class scopes.
+    fn visit_in_brace_scope(&mut self, node: Node<'t>) {
+        let at = node.start_byte();
+        let namespaces = self.brace_scopes.as_ref().map(|s| s.namespaces_at(at)).unwrap_or_default();
+        let saved = std::mem::replace(&mut self.namespace_prefix, namespaces);
+        let mut base = self.stack.len();
+        while base > 1 && self.class_scope_rows.contains(&self.stack[base - 1].row) {
+            base -= 1;
+        }
+        let mut walked: Option<Vec<Scope>> = None;
+        if base == 1 {
+            let classes = self.class_scopes.at(at);
+            let same = classes.len() == self.stack.len() - base
+                && classes.iter().zip(&self.stack[base..]).all(|(c, s)| c.row == s.row);
+            if !same {
+                walked = Some(self.stack.split_off(base));
+                self.stack.extend(classes);
+            }
+        }
+        self.dispatch_node(node);
+        if let Some(walked) = walked {
+            self.stack.truncate(base);
+            self.stack.extend(walked);
+        }
+        self.namespace_prefix = saved;
+    }
+
+    /// cppBodyEnd: where a class-like node ends in brace scopes — the `}`
+    /// that closes its body — or None to keep the tree's.
+    fn brace_body_end(&self, body: Node<'t>) -> Option<(u32, u32)> {
+        let close = self.brace_scopes.as_ref()?.close_of(body.start_byte())?;
+        Some(BraceScopes::position_of(self.src, &self.line_starts, close + 1))
+    }
+
+    /// openCppClassScope: a class-like node's body as a scope for visit_in_brace_scope.
+    fn open_class_scope(&mut self, scope: &Scope, body: Node<'t>) {
+        let Some(close) = self.brace_scopes.as_ref().and_then(|s| s.close_of(body.start_byte())) else { return };
+        if self.class_scopes.add(body.start_byte(), close, scope.clone()) {
+            self.class_scope_rows.insert(scope.row);
+        }
+    }
+
+    fn dispatch_node(&mut self, node: Node<'t>) {
         stack_guard!();
         let kind = node.kind();
         let mut skip_children = false;
@@ -929,10 +1171,8 @@ impl<'t> Walker<'t> {
                 .unwrap_or_default();
             if !ns_name.is_empty() {
                 self.namespace_prefix.push(ns_name);
-                for i in 0..node.named_child_count() {
-                    if let Some(c) = node.named_child(i) {
-                        self.visit_node(c);
-                    }
+                for c in node.named_children(&mut node.walk()) {
+                    self.visit_node(c);
                 }
                 self.namespace_prefix.pop();
                 return;
@@ -970,8 +1210,31 @@ impl<'t> Walker<'t> {
         {
             skip_children = self.extract_type_alias(node);
         } else if kind == "declaration" && !self.inside_class_like() {
+            // A class, struct, union or enum defined in the declaration's type
+            // (`struct Foo { … } foo;`) is a definition like one written on its
+            // own, and the variables keep their nodes beside it — so is, in
+            // brace scopes, a class the tree reads as a declaration's type
+            // (glued to the tokens after it by error recovery). The fn-ref
+            // scan skips the walked type, which captured its own (the TS
+            // walked set).
+            let defined_type = node
+                .child_by_field_name("type")
+                .filter(|t| self.walk_declared_types && is_class_like_definition(*t));
+            if let Some(t) = defined_type {
+                self.visit_node(t);
+            }
             self.extract_variable(node);
-            self.scan_fn_ref_subtree(node, 0);
+            match defined_type {
+                Some(t) => {
+                    self.maybe_capture_fn_refs(node);
+                    for c in node.named_children(&mut node.walk()) {
+                        if c.id() != t.id() {
+                            self.scan_fn_ref_subtree(c, 1);
+                        }
+                    }
+                }
+                None => self.scan_fn_ref_subtree(node, 0),
+            }
             skip_children = true;
         } else if self.variant == Variant::Cpp
             && kind == "field_declaration"
@@ -996,10 +1259,8 @@ impl<'t> Walker<'t> {
         }
 
         if !skip_children {
-            for i in 0..node.named_child_count() {
-                if let Some(c) = node.named_child(i) {
-                    self.visit_node(c);
-                }
+            for c in node.named_children(&mut node.walk()) {
+                self.visit_node(c);
             }
         }
     }
@@ -1041,7 +1302,7 @@ impl<'t> Walker<'t> {
         // for c/cpp: not in TYPE_ANNOTATION_LANGUAGES, and the decorator node
         // kinds never appear as direct children/preceding siblings in these
         // grammars — `attribute` only occurs under attribute_declaration.)
-        self.stack.push(Scope { row, kind: "function", name });
+        self.stack.push(Scope { row, kind: "function", name, qualified: None });
         if let Some(body) = node.child_by_field_name("body") {
             self.visit_function_body(body);
         }
@@ -1111,11 +1372,17 @@ impl<'t> Walker<'t> {
             }
         }
 
-        self.stack.push(Scope { row, kind: "method", name });
+        self.stack.push(Scope { row, kind: "method", name, qualified: None });
         if let Some(body) = node.child_by_field_name("body") {
             self.visit_function_body(body);
         }
         self.stack.pop();
+    }
+
+    /// docstringFor a class-like node: the comment above the declaration it is
+    /// defined in (the c/cpp getDeclarationWrapper), else above the node.
+    fn class_like_docstring(&self, node: Node<'t>) -> Option<String> {
+        preceding_docstring(defining_declaration(node).unwrap_or(node), self.src)
     }
 
     /// extractClass for cpp class_specifier (skipBodilessClass, #1093).
@@ -1123,18 +1390,22 @@ impl<'t> Walker<'t> {
         stack_guard!();
         let Some(body) = node.child_by_field_name("body") else { return };
         let name = self.extract_name(node);
+        let scoped = self.written_scope_qualified_name(node, &name);
         let extra = Extra {
-            docstring: preceding_docstring(node, self.src),
+            docstring: self.class_like_docstring(node),
             visibility: self.visibility_of(node),
+            end: self.brace_body_end(body),
+            qualified_name: scoped.clone(),
             ..Extra::default()
         };
         let Some(row) = self.create_node("class", &name, node, extra) else { return };
+        let scope = Scope { row, kind: "class", name, qualified: scoped };
+        self.open_class_scope(&scope, body);
         self.extract_inheritance(node, row);
-        self.stack.push(Scope { row, kind: "class", name });
-        for i in 0..body.named_child_count() {
-            if let Some(c) = body.named_child(i) {
-                self.visit_node(c);
-            }
+        self.push_member_type_refs(node, row, &scope.name);
+        self.stack.push(scope);
+        for c in body.named_children(&mut body.walk()) {
+            self.visit_node(c);
         }
         self.stack.pop();
     }
@@ -1144,18 +1415,22 @@ impl<'t> Walker<'t> {
         stack_guard!();
         let Some(body) = node.child_by_field_name("body") else { return };
         let name = self.extract_name(node);
+        let scoped = self.written_scope_qualified_name(node, &name);
         let extra = Extra {
-            docstring: preceding_docstring(node, self.src),
+            docstring: self.class_like_docstring(node),
             visibility: if self.variant == Variant::Cpp { self.visibility_of(node) } else { None },
+            end: self.brace_body_end(body),
+            qualified_name: scoped.clone(),
             ..Extra::default()
         };
         let Some(row) = self.create_node(kind, &name, node, extra) else { return };
+        let scope = Scope { row, kind, name, qualified: scoped };
+        self.open_class_scope(&scope, body);
         self.extract_inheritance(node, row);
-        self.stack.push(Scope { row, kind, name });
-        for i in 0..body.named_child_count() {
-            if let Some(c) = body.named_child(i) {
-                self.visit_node(c);
-            }
+        self.push_member_type_refs(node, row, &scope.name);
+        self.stack.push(scope);
+        for c in body.named_children(&mut body.walk()) {
+            self.visit_node(c);
         }
         self.stack.pop();
     }
@@ -1165,15 +1440,14 @@ impl<'t> Walker<'t> {
         let Some(body) = node.child_by_field_name("body") else { return };
         let name = self.extract_name(node);
         let extra = Extra {
-            docstring: preceding_docstring(node, self.src),
+            docstring: self.class_like_docstring(node),
             visibility: if self.variant == Variant::Cpp { self.visibility_of(node) } else { None },
             ..Extra::default()
         };
         let Some(row) = self.create_node("enum", &name, node, extra) else { return };
         self.extract_inheritance(node, row);
-        self.stack.push(Scope { row, kind: "enum", name });
-        for i in 0..body.named_child_count() {
-            let Some(child) = body.named_child(i) else { continue };
+        self.stack.push(Scope { row, kind: "enum", name, qualified: None });
+        for child in body.named_children(&mut body.walk()) {
             if child.kind() == "enumerator" {
                 self.extract_enum_members(child);
             } else {
@@ -1206,8 +1480,7 @@ impl<'t> Walker<'t> {
         // WITH a body decides the node kind (anon inner specifier takes the
         // typedef's name).
         let mut resolved: Option<&'static str> = None;
-        for i in 0..node.named_child_count() {
-            let Some(child) = node.named_child(i) else { continue };
+        for child in node.named_children(&mut node.walk()) {
             if child.kind() == "enum_specifier" && child.child_by_field_name("body").is_some() {
                 resolved = Some("enum");
                 break;
@@ -1232,18 +1505,19 @@ impl<'t> Walker<'t> {
             ) else {
                 return true;
             };
-            self.stack.push(Scope { row, kind, name });
             let type_child = node
                 .child_by_field_name("type")
                 .or_else(|| self.find_child_by_kind(node, "struct_specifier"))
                 .or_else(|| self.find_child_by_kind(node, "union_specifier"));
             if let Some(tc) = type_child {
                 self.extract_inheritance(tc, row);
+                self.push_member_type_refs(tc, row, &name);
+            }
+            self.stack.push(Scope { row, kind, name, qualified: None });
+            if let Some(tc) = type_child {
                 let body = tc.child_by_field_name("body").unwrap_or(tc);
-                for i in 0..body.named_child_count() {
-                    if let Some(c) = body.named_child(i) {
-                        self.visit_node(c);
-                    }
+                for c in body.named_children(&mut body.walk()) {
+                    self.visit_node(c);
                 }
             }
             self.stack.pop();
@@ -1259,12 +1533,11 @@ impl<'t> Walker<'t> {
             ) else {
                 return true;
             };
-            self.stack.push(Scope { row, kind: "enum", name });
+            self.stack.push(Scope { row, kind: "enum", name, qualified: None });
             if let Some(inner) = self.find_child_by_kind(node, "enum_specifier") {
                 self.extract_inheritance(inner, row);
                 if let Some(body) = inner.child_by_field_name("body") {
-                    for i in 0..body.named_child_count() {
-                        let Some(child) = body.named_child(i) else { continue };
+                    for child in body.named_children(&mut body.walk()) {
                         if child.kind() == "enumerator" {
                             self.extract_enum_members(child);
                         } else {
@@ -1277,7 +1550,10 @@ impl<'t> Walker<'t> {
             return true;
         }
 
-        self.create_node("type_alias", &name, node, Extra { docstring, ..Extra::default() });
+        if let Some(row) = self.create_node("type_alias", &name, node, Extra { docstring, ..Extra::default() }) {
+            let names = self.alias_type_names(node, &name);
+            self.push_type_refs(names, row);
+        }
         false
     }
 
@@ -1301,8 +1577,7 @@ impl<'t> Walker<'t> {
             if has_function_ancestor(node) {
                 return;
             }
-            for i in 0..node.named_child_count() {
-                let Some(child) = node.named_child(i) else { continue };
+            for child in node.named_children(&mut node.walk()) {
                 if !matches!(
                     child.kind(),
                     "init_declarator" | "pointer_declarator" | "array_declarator"
@@ -1335,8 +1610,7 @@ impl<'t> Walker<'t> {
         } else {
             // Generic fallback: direct identifier children only (`int x;`
             // extracts; `int x = 5;` nests in an init_declarator and does not).
-            for i in 0..node.named_child_count() {
-                let Some(child) = node.named_child(i) else { continue };
+            for child in node.named_children(&mut node.walk()) {
                 if child.kind() != "identifier" {
                     continue;
                 }
@@ -1404,12 +1678,10 @@ impl<'t> Walker<'t> {
                     if child.kind() != "ERROR" {
                         continue;
                     }
-                    for j in 0..child.named_child_count() {
-                        if let Some(op) = child.named_child(j) {
-                            if op.kind() == "operator_name" {
-                                operator_name = self.text(op).to_string();
-                                break 'err;
-                            }
+                    for op in child.named_children(&mut child.walk()) {
+                        if op.kind() == "operator_name" {
+                            operator_name = self.text(op).to_string();
+                            break 'err;
                         }
                     }
                 }
@@ -1604,8 +1876,7 @@ impl<'t> Walker<'t> {
         }
         let mut instantiates = false;
         let mut arities = Vec::new();
-        for i in 0..node.named_child_count() {
-            let Some(child) = node.named_child(i) else { continue };
+        for child in node.named_children(&mut node.walk()) {
             if child.kind() == "storage_class_specifier" && self.text(child) == "extern" {
                 return none;
             }
@@ -1804,8 +2075,7 @@ impl<'t> Walker<'t> {
         // C++ local fn-pointer bindings: declarations and branch reassignments.
         if self.variant == Variant::Cpp && !self.stack.is_empty() {
             if kind == "declaration" {
-                for i in 0..node.named_child_count() {
-                    let Some(child) = node.named_child(i) else { continue };
+                for child in node.named_children(&mut node.walk()) {
                     if child.kind() != "init_declarator" {
                         continue;
                     }
@@ -1856,27 +2126,25 @@ impl<'t> Walker<'t> {
             return;
         }
 
-        for i in 0..node.named_child_count() {
-            if let Some(c) = node.named_child(i) {
-                self.visit_for_calls_and_structure(c);
-            }
+        for c in node.named_children(&mut node.walk()) {
+            self.visit_for_calls_and_structure(c);
         }
     }
 
     // --- inheritance ---------------------------------------------------------
 
     /// extractInheritance — the branches whose node kinds occur in the c/cpp
-    /// grammars: base_class_clause (#1043), the field_declaration Go-embedding
-    /// shape, and the field_declaration_list recursion that reaches it.
+    /// grammars: base_class_clause (#1043) and the field_declaration_list
+    /// recursion. A member `field_declaration` is never a supertype: the TS
+    /// Go-embedding check is gated to Go, since c/cpp members nest their
+    /// field_identifier inside a pointer/array/function declarator.
     fn extract_inheritance(&mut self, node: Node<'t>, class_row: u32) {
         stack_guard!();
         let extends_kind = edge_kind_index("extends").unwrap();
-        for i in 0..node.named_child_count() {
-            let Some(child) = node.named_child(i) else { continue };
+        for child in node.named_children(&mut node.walk()) {
             match child.kind() {
                 "base_class_clause" => {
-                    for j in 0..child.named_child_count() {
-                        let Some(t) = child.named_child(j) else { continue };
+                    for t in child.named_children(&mut child.walk()) {
                         if matches!(
                             t.kind(),
                             "type_identifier" | "qualified_identifier" | "template_type"
@@ -1886,23 +2154,145 @@ impl<'t> Walker<'t> {
                         }
                     }
                 }
-                "field_declaration" => {
-                    let has_field_identifier = (0..child.named_child_count())
-                        .filter_map(|j| child.named_child(j))
-                        .any(|c| c.kind() == "field_identifier");
-                    if !has_field_identifier {
-                        let type_id = (0..child.named_child_count())
-                            .filter_map(|j| child.named_child(j))
-                            .find(|c| c.kind() == "type_identifier");
-                        if let Some(type_id) = type_id {
-                            let name = self.text(type_id).to_string();
-                            self.push_ref_at(class_row, &name, extends_kind, type_id);
-                        }
-                    }
-                }
                 "field_declaration_list" | "class_heritage" => {
                     self.extract_inheritance(child, class_row);
                 }
+                _ => {}
+            }
+        }
+    }
+
+    // --- the types members and aliases are declared with --------------------
+
+    /// extractCMemberTypeRefs (tree-sitter.ts): a class, struct or union
+    /// references the types its members are declared with, as the class:
+    /// members mint no nodes, and impact never climbs from a member to its
+    /// container.
+    fn push_member_type_refs(&mut self, specifier: Node<'t>, row: u32, own_name: &str) {
+        if is_unnamed_member_type(specifier) {
+            return;
+        }
+        let names = self.member_type_names(specifier, own_name);
+        self.push_type_refs(names, row);
+    }
+
+    fn push_type_refs(&mut self, names: Vec<(String, Node<'t>)>, row: u32) {
+        let references = edge_kind_index("references").unwrap();
+        for (name, node) in names {
+            self.push_ref_at(row, &name, references, node);
+        }
+    }
+
+    /// cMemberTypeNames (languages/c-cpp.ts): the type names a class, struct or
+    /// union's members are declared with, in source order, each with the node
+    /// it is read at.
+    fn member_type_names(&self, specifier: Node<'t>, own_name: &str) -> Vec<(String, Node<'t>)> {
+        let mut names = Vec::new();
+        let mut own = HashSet::from([own_name.to_string()]);
+        if let Some(tag) = specifier.child_by_field_name("name") {
+            own.insert(strip_cpp_template_args(self.text(tag)));
+        }
+        if let Some(body) = specifier.child_by_field_name("body") {
+            self.collect_member_type_names(body, &own, &mut names);
+        }
+        names
+    }
+
+    /// cAliasTypeNames (languages/c-cpp.ts): the type names an alias is
+    /// declared with.
+    fn alias_type_names(&self, alias: Node<'t>, own_name: &str) -> Vec<(String, Node<'t>)> {
+        let mut names = Vec::new();
+        let own = HashSet::from([own_name.to_string()]);
+        if let Some(ty) = alias.child_by_field_name("type") {
+            self.collect_type_names(ty, &own, &mut names);
+        }
+        let mut cursor = alias.walk();
+        for declarator in alias.children_by_field_name("declarator", &mut cursor) {
+            self.collect_declarator_type_names(declarator, &own, &mut names);
+        }
+        names
+    }
+
+    fn collect_member_type_names(&self, list: Node<'t>, own: &HashSet<String>, names: &mut Vec<(String, Node<'t>)>) {
+        stack_guard!();
+        for child in (0..list.named_child_count()).filter_map(|i| list.named_child(i)) {
+            if is_member_conditional(child.kind()) {
+                self.collect_member_type_names(child, own, names);
+                continue;
+            }
+            if child.kind() != "field_declaration" {
+                continue;
+            }
+            let Some(ty) = child.child_by_field_name("type") else { continue };
+            let mut cursor = child.walk();
+            let declarators: Vec<Node<'t>> = child.children_by_field_name("declarator", &mut cursor).collect();
+            let unnamed_body = if is_class_like_specifier(ty.kind()) && ty.child_by_field_name("name").is_none() {
+                ty.child_by_field_name("body")
+            } else {
+                None
+            };
+            if let Some(body) = unnamed_body {
+                self.collect_member_type_names(body, own, names);
+            } else if !declarators.is_empty() {
+                self.collect_type_names(ty, own, names);
+            }
+            for declarator in declarators {
+                if !declares_member_function(declarator) {
+                    self.collect_declarator_type_names(declarator, own, names);
+                }
+            }
+        }
+    }
+
+    /// collectDeclaratorTypeNames (languages/c-cpp.ts): those of a function
+    /// pointer's parameters.
+    fn collect_declarator_type_names(&self, declarator: Node<'t>, own: &HashSet<String>, names: &mut Vec<(String, Node<'t>)>) {
+        stack_guard!();
+        if declarator.kind() == "function_declarator" {
+            if let Some(parameters) = declarator.child_by_field_name("parameters") {
+                self.collect_type_names(parameters, own, names);
+            }
+        }
+        if !declarator.kind().ends_with("declarator") {
+            return;
+        }
+        if let Some(inner) = inner_declarator(declarator) {
+            self.collect_declarator_type_names(inner, own, names);
+        }
+    }
+
+    /// collectCTypeNames (languages/c-cpp.ts).
+    fn collect_type_names(&self, node: Node<'t>, own: &HashSet<String>, names: &mut Vec<(String, Node<'t>)>) {
+        stack_guard!();
+        if matches!(node.kind(), "decltype" | "placeholder_type_specifier") {
+            return;
+        }
+        if matches!(node.kind(), "type_identifier" | "qualified_identifier" | "template_type") {
+            let name = strip_cpp_template_args(self.text(node)).trim().to_string();
+            if !name.is_empty() && !own.contains(&name) && !c_standard_type_name_re().is_match(&name) {
+                names.push((name, node));
+            }
+            self.collect_template_arguments(node, own, names);
+            return;
+        }
+        if is_class_like_specifier(node.kind()) {
+            if let Some(tag) = node.child_by_field_name("name") {
+                self.collect_type_names(tag, own, names);
+                return;
+            }
+        }
+        for c in (0..node.named_child_count()).filter_map(|i| node.named_child(i)) {
+            self.collect_type_names(c, own, names);
+        }
+    }
+
+    /// collectTemplateArguments (languages/c-cpp.ts).
+    fn collect_template_arguments(&self, node: Node<'t>, own: &HashSet<String>, names: &mut Vec<(String, Node<'t>)>) {
+        stack_guard!();
+        for c in (0..node.named_child_count()).filter_map(|i| node.named_child(i)) {
+            match c.kind() {
+                "template_argument_list" => self.collect_type_names(c, own, names),
+                "qualified_identifier" | "template_type" => self.collect_template_arguments(c, own, names),
                 _ => {}
             }
         }
@@ -1931,10 +2321,8 @@ impl<'t> Walker<'t> {
         let mut values: Vec<Node<'t>> = Vec::new();
         match mode {
             Mode::Args | Mode::List => {
-                for i in 0..node.named_child_count() {
-                    if let Some(c) = node.named_child(i) {
-                        values.push(c);
-                    }
+                for c in node.named_children(&mut node.walk()) {
+                    values.push(c);
                 }
             }
             Mode::Rhs => {
@@ -2043,10 +2431,8 @@ impl<'t> Walker<'t> {
             return;
         }
         self.maybe_capture_fn_refs(node);
-        for i in 0..node.named_child_count() {
-            if let Some(c) = node.named_child(i) {
-                self.scan_fn_ref_subtree(c, depth + 1);
-            }
+        for c in node.named_children(&mut node.walk()) {
+            self.scan_fn_ref_subtree(c, depth + 1);
         }
     }
 
@@ -2130,10 +2516,8 @@ impl<'t> Walker<'t> {
                     }
                 }
             }
-            for i in 0..n.named_child_count() {
-                if let Some(c) = n.named_child(i) {
-                    dstack.push(c);
-                }
+            for c in n.named_children(&mut n.walk()) {
+                dstack.push(c);
             }
         }
         let shadowed: Vec<String> = decl_counts
@@ -2183,10 +2567,8 @@ impl<'t> Walker<'t> {
                         }
                     }
                 }
-                for i in 0..n.named_child_count() {
-                    if let Some(c) = n.named_child(i) {
-                        stack.push(c);
-                    }
+                for c in n.named_children(&mut n.walk()) {
+                    stack.push(c);
                 }
             }
         }
@@ -2195,9 +2577,21 @@ impl<'t> Walker<'t> {
 
 // --- free helpers ------------------------------------------------------------
 
+/// cppQualifiedIdName (languages/c-cpp.ts): the name a `qualified_identifier`
+/// ends in, past its scopes. None when the tree lacks one.
+fn cpp_qualified_id_name(qid: Node) -> Option<Node> {
+    let mut name = qid;
+    while name.kind() == "qualified_identifier" {
+        name = name.child_by_field_name("name")?;
+    }
+    Some(name)
+}
+
 /// findDeclaratorQualifiedId (languages/c-cpp.ts:13): BFS for the declarator's
-/// `qualified_identifier`, skipping parameter_list + trailing_return_type so a
-/// qualified PARAMETER type can't be mistaken for the method name.
+/// `qualified_identifier`, skipping the parts that hold types or expressions
+/// (DECLARATOR_NON_NAME_PARTS: parameter_list, trailing_return_type, noexcept,
+/// throw_specifier, requires_clause) so a qualified PARAMETER type, or a call
+/// in `noexcept(…)`, can't be mistaken for the method name.
 fn find_declarator_qualified_id(declarator: Node) -> Option<Node> {
     let mut queue: VecDeque<Node> = VecDeque::new();
     queue.push_back(declarator);
@@ -2205,18 +2599,19 @@ fn find_declarator_qualified_id(declarator: Node) -> Option<Node> {
         if current.kind() == "qualified_identifier" {
             return Some(current);
         }
-        for i in 0..current.named_child_count() {
-            if let Some(child) = current.named_child(i) {
-                if child.kind() != "parameter_list" && child.kind() != "trailing_return_type" {
-                    queue.push_back(child);
-                }
+        for child in current.named_children(&mut current.walk()) {
+            if !matches!(
+                child.kind(),
+                "parameter_list" | "trailing_return_type" | "noexcept" | "throw_specifier" | "requires_clause"
+            ) {
+                queue.push_back(child);
             }
         }
     }
     None
 }
 
-/// cDeclaratorIdentifier (tree-sitter.ts:234): resolve the declared identifier
+/// cDeclaratorIdentifier (languages/c-cpp.ts): resolve the declared identifier
 /// through init/pointer/array/parenthesized declarator wrappers; a
 /// function_declarator means prototype/fn-ptr — null. (The C grammar's
 /// parenthesized_declarator exposes no `declarator` field, so that arm always
@@ -2240,6 +2635,57 @@ fn c_declarator_identifier(node: Node) -> Option<Node> {
         }
     }
     None
+}
+
+/// CLASS_LIKE_SPECIFIERS (languages/c-cpp.ts).
+fn is_class_like_specifier(kind: &str) -> bool {
+    matches!(kind, "class_specifier" | "struct_specifier" | "union_specifier" | "enum_specifier")
+}
+
+/// isClassLikeDefinition (languages/c-cpp.ts): a class/struct/union/enum
+/// specifier that carries a body defines the type; `struct Foo *p` and the
+/// forward declaration `class Foo;` only name it.
+fn is_class_like_definition(node: Node) -> bool {
+    is_class_like_specifier(node.kind()) && node.child_by_field_name("body").is_some()
+}
+
+/// isUnnamedMemberType (languages/c-cpp.ts): its members are its holder's.
+fn is_unnamed_member_type(specifier: Node) -> bool {
+    specifier.child_by_field_name("name").is_none()
+        && specifier.parent().map(|p| p.kind() == "field_declaration").unwrap_or(false)
+}
+
+/// MEMBER_CONDITIONALS (languages/c-cpp.ts).
+fn is_member_conditional(kind: &str) -> bool {
+    matches!(kind, "preproc_if" | "preproc_ifdef" | "preproc_else" | "preproc_elif" | "preproc_elifdef")
+}
+
+/// innerDeclarator (languages/c-cpp.ts).
+fn inner_declarator(declarator: Node) -> Option<Node> {
+    declarator.child_by_field_name("declarator").or_else(|| declarator.named_child(0))
+}
+
+/// declaresMemberFunction (languages/c-cpp.ts).
+fn declares_member_function(declarator: Node) -> bool {
+    let mut d = Some(declarator);
+    while let Some(n) = d.filter(|n| matches!(n.kind(), "pointer_declarator" | "reference_declarator")) {
+        d = inner_declarator(n);
+    }
+    d.filter(|n| n.kind() == "function_declarator")
+        .map(|n| n.child_by_field_name("declarator").map(|i| i.kind()) != Some("parenthesized_declarator"))
+        .unwrap_or(false)
+}
+
+/// definingDeclaration (languages/c-cpp.ts): the `declaration` a class-like
+/// definition is the type of (`struct Foo { … } foo;`). Its comment documents
+/// the type, and an unnamed type takes the name of its first variable.
+fn defining_declaration(node: Node) -> Option<Node> {
+    if !is_class_like_definition(node) {
+        return None;
+    }
+    let parent = node.parent()?;
+    let is_type = parent.child_by_field_name("type").map(|t| t.id()) == Some(node.id());
+    (parent.kind() == "declaration" && is_type).then_some(parent)
 }
 
 /// isMacroMisparsedTypeDecl (languages/c-cpp.ts:261): `class MACRO Name {…}`

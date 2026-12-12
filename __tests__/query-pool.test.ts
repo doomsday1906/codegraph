@@ -136,13 +136,20 @@ describe('QueryPool', () => {
     });
     const pool = new QueryPool({ root: '/x', size: 5, createWorker: () => new FakeWorker(behavior) });
     const calls = Promise.all(Array.from({ length: 5 }, (_, i) => pool.run('codegraph_search', { i })));
-    await sleep(40); // let all workers spawn (cold-start cap → a few generations) + dispatch
-    expect(maxActive).toBe(5);
-    release();
-    const results = await calls;
-    expect(results.every((r) => /^r\d+$/.test(r.content[0].text))).toBe(true);
-    await pool.destroy();
-  });
+    try {
+      // The cold-start cap (2 spawns at a time) means reaching 5 in-flight
+      // needs three spawn generations, and how long that takes is load, not
+      // correctness — a fixed 40ms window observed only 2 of 5 under load
+      // while the pool was still healthy. Wait for the concurrency itself.
+      await vi.waitFor(() => expect(maxActive).toBe(5), { timeout: 15_000, interval: 10 });
+      release();
+      const results = await calls;
+      expect(results.every((r) => /^r\d+$/.test(r.content[0].text))).toBe(true);
+    } finally {
+      release(); // idempotent; also unblocks the calls if the wait failed
+      await pool.destroy();
+    }
+  }, 30_000);
 
   it('does not spawn the whole pool for a single call (pending-aware growth)', async () => {
     let created = 0;

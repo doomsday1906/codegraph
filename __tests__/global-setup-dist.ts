@@ -2,6 +2,15 @@
  * Build what the suite reads from `dist/` before tests spawn the CLI or load
  * workers and the viewer (#1879). Keep the engine first: the viewer build
  * checks the engine's copied grammars.
+ *
+ * Staged route: when `CODEGRAPH_TEST_DIST` names an already-built dist (the
+ * local deployment points it at the release copy it just built and staged,
+ * see scripts/deploy-local.mjs), the staged conformance suites load every
+ * runtime file from there, so rebuilding the source `dist/` here would only
+ * repeat the qualified build. Validate the staged artifacts instead and
+ * fail closed on a missing or incomplete staged dist — never fall back to
+ * rebuilding the source, which would mask a bad staged runtime. With the
+ * variable unset, the ordinary build-or-reuse path below is unchanged.
  */
 import { execFileSync, execSync } from 'child_process';
 import { createHash } from 'crypto';
@@ -86,6 +95,65 @@ export function ensureTestDist(root: string, runBuild: BuildRunner = build): voi
   }
 }
 
+/**
+ * Runtime files the staged conformance suites (`source-indexing`,
+ * `query-pool`, `kernel-wide-comments`, `explore-guard-grammars`) load from
+ * `CODEGRAPH_TEST_DIST`, directly or through the staged engine they spawn:
+ * the CLI and entry points they require, the query-pool worker files, and
+ * the schema/grammars the staged engine reads from its own dist. No staged
+ * suite reads the viewer, so `dist/viewer/` is deliberately not required.
+ */
+const STAGED_TEST_DIST_FILES = [
+  'bin/codegraph.js',
+  'index.js',
+  'file-limits.js',
+  'project-config.js',
+  'db/schema.sql',
+  'mcp/tools.js',
+  'mcp/query-pool.js',
+  'mcp/engine.js',
+  'mcp/query-worker.js',
+  'graph/branch-guards.js',
+  'extraction/grammars.js',
+  'extraction/tree-sitter.js',
+  'extraction/kernel/index.js',
+  'extraction/kernel/decode.js',
+] as const;
+
+/** Exported for isolated filesystem fixtures; Vitest calls it via `setup`. */
+export function ensureStagedTestDist(stagedDist: string): void {
+  const fail = (detail: string): never => {
+    throw new Error(`[test setup] CODEGRAPH_TEST_DIST=${stagedDist || '(empty)'} ${detail}`);
+  };
+  if (!stagedDist.trim()) fail('is empty; refusing to fall back to a source-dist build.');
+  const root = path.resolve(stagedDist);
+  if (!fs.existsSync(root)) fail('does not exist; refusing to fall back to a source-dist build.');
+  if (!fs.statSync(root).isDirectory()) fail('is not a directory; refusing to fall back to a source-dist build.');
+
+  const missing: string[] = [];
+  for (const file of STAGED_TEST_DIST_FILES) {
+    let fileStat: fs.Stats | undefined;
+    try {
+      fileStat = fs.statSync(path.join(root, file));
+    } catch { /* recorded below */ }
+    if (!fileStat?.isFile() || fileStat.size === 0) missing.push(file);
+  }
+  const wasmDir = path.join(root, 'extraction/wasm');
+  let hasWasm = false;
+  try {
+    hasWasm = fs.readdirSync(wasmDir).some(name => name.endsWith('.wasm'));
+  } catch { /* recorded below */ }
+  if (!hasWasm) missing.push('extraction/wasm/*.wasm');
+  if (missing.length > 0) {
+    fail(`is missing or empty staged artifact(s): ${missing.join(', ')}; refusing to fall back to a source-dist build.`);
+  }
+}
+
 export default function setup(): void {
+  const stagedDist = process.env.CODEGRAPH_TEST_DIST;
+  if (stagedDist !== undefined) {
+    ensureStagedTestDist(stagedDist);
+    return;
+  }
   ensureTestDist(ROOT);
 }

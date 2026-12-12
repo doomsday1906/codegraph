@@ -69,6 +69,12 @@ function main(args) {
   // same suite against the source dist first tested nothing extra — the
   // staged dist is a copy of it — and doubled the conformance stage that
   // timed out at 330s before staging was reached (test-3nvo4t7n.log).
+  // CODEGRAPH_TEST_DIST also tells __tests__/global-setup-dist.ts to reuse
+  // this already-built staged dist (failing closed if it is missing or
+  // incomplete) instead of rebuilding the source engine/viewer a second
+  // time — that repeat build is what pushed the ea4a5c8f deployment over
+  // the same 330s limit. Ordinary unset-runtime test runs keep their
+  // build-or-reuse-source-dist behavior.
   const sourceChecks = ['--liftoff-only', 'node_modules/vitest/vitest.mjs', 'run',
     '__tests__/source-indexing.test.ts', '__tests__/query-pool.test.ts', '__tests__/kernel-wide-comments.test.ts',
     '__tests__/explore-guard-grammars.test.ts',

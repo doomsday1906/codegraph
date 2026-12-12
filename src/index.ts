@@ -441,25 +441,41 @@ export class CodeGraph {
     }
 
     const dbPath = getDatabasePath(resolvedRoot);
+    // Recreation is destructive (unlink + re-init), so it must cooperate with
+    // the same existing cross-process exclusion every writer uses —
+    // codegraph.lock — BEFORE any destructive work. Without this, a normal
+    // `codegraph index` could replace the database file inside another
+    // process's lock-held qualification interval (the explicit
+    // full-reconcile peek/open, or sync's peek/reopen of a replaced
+    // database), swapping out the very file that process qualified.
+    // indexAll re-acquires the lock for the bulk load itself; between the
+    // release here and that acquire, a concurrent sync sees the fresh
+    // empty database and steps aside or refuses via its recreate guards.
+    const recreateLock = new FileLock(path.join(getCodeGraphDir(resolvedRoot), 'codegraph.lock'));
+    recreateLock.acquire();
     try {
-      removeDatabaseFiles(dbPath);
-    } catch (err) {
-      // POSIX unlinks an open file fine; this fires mainly on Windows when a
-      // live daemon/MCP server still holds the database. Turn the raw EBUSY into
-      // an actionable instruction instead of a generic failure.
-      const reason = err instanceof Error ? err.message : String(err);
-      throw new Error(
-        `Could not rebuild the index — the database file is in use (${reason}). ` +
-          `Stop any running CodeGraph MCP server/daemon for this project and retry, ` +
-          `or remove the ${getCodeGraphDir(resolvedRoot)} directory and run "codegraph init".`
-      );
+      try {
+        removeDatabaseFiles(dbPath);
+      } catch (err) {
+        // POSIX unlinks an open file fine; this fires mainly on Windows when a
+        // live daemon/MCP server still holds the database. Turn the raw EBUSY into
+        // an actionable instruction instead of a generic failure.
+        const reason = err instanceof Error ? err.message : String(err);
+        throw new Error(
+          `Could not rebuild the index — the database file is in use (${reason}). ` +
+            `Stop any running CodeGraph MCP server/daemon for this project and retry, ` +
+            `or remove the ${getCodeGraphDir(resolvedRoot)} directory and run "codegraph init".`
+        );
+      }
+
+      // Re-create an empty, freshly-schema'd database at the same path.
+      const db = DatabaseConnection.initialize(dbPath);
+      const queries = new QueryBuilder(db.getDb());
+
+      return new CodeGraph(db, queries, resolvedRoot);
+    } finally {
+      recreateLock.release();
     }
-
-    // Re-create an empty, freshly-schema'd database at the same path.
-    const db = DatabaseConnection.initialize(dbPath);
-    const queries = new QueryBuilder(db.getDb());
-
-    return new CodeGraph(db, queries, resolvedRoot);
   }
 
   /**

@@ -64,11 +64,15 @@ function main(args) {
   run('npm', ['run', 'build:kernel'], source, { ...process.env, CARGO_BUILD_JOBS: '2' });
   run('npm', ['run', 'build']);
   run(process.execPath, ['--liftoff-only', '--test', '__tests__/source-compatibility.test.cjs']);
+  // Release conformance runs once, against the staged artifact in activate()
+  // below (CODEGRAPH_TEST_DIST=<release>/lib/dist, release node). Running the
+  // same suite against the source dist first tested nothing extra — the
+  // staged dist is a copy of it — and doubled the conformance stage that
+  // timed out at 330s before staging was reached (test-3nvo4t7n.log).
   const sourceChecks = ['--liftoff-only', 'node_modules/vitest/vitest.mjs', 'run',
     '__tests__/source-indexing.test.ts', '__tests__/query-pool.test.ts', '__tests__/kernel-wide-comments.test.ts',
     '__tests__/explore-guard-grammars.test.ts',
     '--project', 'engine', '--maxWorkers', '1', '--minWorkers', '1', '--testTimeout', '60000'];
-  run(process.execPath, sourceChecks);
   const release = path.join(dataRoot, 'releases', revision + '-' + Date.now());
   const lib = path.join(release, 'lib');
   fs.mkdirSync(lib, { recursive: true });

@@ -12,6 +12,10 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### New Features
+
+- `codegraph sync --full-reconcile` rechecks a copied index against the files and settings now on disk — including files your settings now include or exclude, and files whose parse language changed — while keeping the extraction of everything unchanged, instead of rebuilding the index from scratch. It refuses an index that was not built complete by the current engine and points to `codegraph index` for those.
+
 ### Fixes
 
 - Native Python extraction walks long comment runs without repeated tree scans, preserving documentation, symbols and references.

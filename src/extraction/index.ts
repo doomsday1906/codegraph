@@ -3164,7 +3164,12 @@ export class ExtractionOrchestrator {
     // successful retry's symbols — a permanent empty file presented as
     // recovered (the #1541 wipe, reintroduced through the marker path).
     const existingFile = this.queries.getFileByPath(filePath);
-    if (existingFile && existingFile.contentHash === contentHash) {
+    // Same content hash alone is not "no changes": when the selected parser
+    // differs from the stored one (a `codegraph.json` extension override
+    // changed since the file was indexed), the stored rows were produced by
+    // another language and must be replaced, not preserved. Only skip the
+    // store when parser and content both match.
+    if (existingFile && existingFile.contentHash === contentHash && existingFile.language === language) {
       const existingIsMarker =
         existingFile.nodeCount === 0 && (existingFile.errors?.length ?? 0) > 0;
       const incomingHasContent = result.nodes.length > 0;
@@ -3984,7 +3989,10 @@ export class ExtractionOrchestrator {
       }
     }
 
-    // Adds / modifications.
+    // Adds / modifications. One override snapshot for the language checks
+    // below: `codegraph.json` cannot change mid-loop in any way a later file
+    // should suddenly honour, and a per-file load is a stat per file.
+    const syncOverrides = loadExtensionOverrides(this.rootDir);
     for (const filePath of currentFiles) {
       // Same cooperative yield as the removals loop — this is the other O(files)
       // synchronous-stat loop that wedges the main thread on a large repo (#905).
@@ -4001,9 +4009,20 @@ export class ExtractionOrchestrator {
       // incremental tool accepts; `index --force` is the escape hatch. Git bumps
       // mtime on every file it writes during checkout/merge, so pulls are caught.)
       if (tracked) {
+        // An explicit extension override is provable from the path alone:
+        // when it no longer selects the stored parser, the size/mtime
+        // shortcut must not skip the file — it falls through to the
+        // read+hash+full-detection check below, which re-indexes it under
+        // the new parser even though its bytes never changed. (Without an
+        // override, a content-derived stored language — Flow `.js`, a C++
+        // `.h` — cannot be judged path-only, and unchanged size+mtime
+        // stands as the accepted pre-filter.)
+        const trackedExt = filePath.substring(filePath.lastIndexOf('.')).toLowerCase();
+        const overrideMismatch = syncOverrides[trackedExt] !== undefined &&
+          detectLanguage(filePath, undefined, syncOverrides) !== tracked.language;
         try {
           const stat = fs.statSync(fullPath);
-          if (stat.size === tracked.size && Math.floor(stat.mtimeMs) === Math.floor(tracked.modifiedAt) &&
+          if (!overrideMismatch && stat.size === tracked.size && Math.floor(stat.mtimeMs) === Math.floor(tracked.modifiedAt) &&
               (stat.size > this.maxSourceFileSizeBytes) === !!tracked.errors?.some(e => e.code === 'size_exceeded')) {
             continue;
           }
@@ -4037,7 +4056,10 @@ export class ExtractionOrchestrator {
         filesToIndex.push(filePath);
         changedFilePaths.push(filePath);
         filesAdded++;
-      } else if (tracked.contentHash !== contentHash) {
+      } else if (tracked.contentHash !== contentHash || this.parseLanguageChanged(filePath, content, tracked, syncOverrides)) {
+        // Same bytes can still need re-extraction when the parser changed
+        // (a `codegraph.json` extension override): the stored extraction
+        // was produced by a different language than the one now selected.
         onFileChange?.(filePath, content);
         filesToIndex.push(filePath);
         changedFilePaths.push(filePath);
@@ -4118,6 +4140,35 @@ export class ExtractionOrchestrator {
       definitionDelta: definitionDelta.length > 0 ? definitionDelta : undefined,
       definitionAddedNames: addedNames.size > 0 ? [...addedNames] : undefined,
     };
+  }
+
+  /**
+   * Whether a tracked file whose content is unchanged must still be
+   * re-extracted because the parser selected today is not the parser that
+   * produced its stored extraction. The proof is the stored per-file
+   * language: replaying detection over the same bytes with today's
+   * extension overrides must reproduce it. A mismatch means extraction
+   * reuse is unproved — the rows were written by another parser — so the
+   * caller re-indexes the file instead of preserving them.
+   *
+   * Oversize files are the one case content cannot be replayed: their
+   * "content" here is a size stamp, not source text, so content-derived
+   * detection (a Flow pragma, a `.h` dialect) cannot be re-run. Only an
+   * explicit extension override gives a path-only answer there; without
+   * one, the stored language stands.
+   */
+  private parseLanguageChanged(
+    filePath: string,
+    content: string,
+    tracked: FileRecord,
+    overrides: Record<string, Language>
+  ): boolean {
+    if (tracked.size > this.maxSourceFileSizeBytes) {
+      const ext = filePath.substring(filePath.lastIndexOf('.')).toLowerCase();
+      if (overrides[ext] === undefined) return false;
+      return detectLanguage(filePath, undefined, overrides) !== tracked.language;
+    }
+    return detectLanguage(filePath, content, overrides) !== tracked.language;
   }
 
   sourceSizeLimitChanged(): boolean {
@@ -4259,7 +4310,7 @@ export class ExtractionOrchestrator {
           continue;
         }
         if (!tracked) added.push(filePath);
-        else if (tracked.contentHash !== hashContent(content)) modified.push(filePath);
+        else if (tracked.contentHash !== hashContent(content) || this.parseLanguageChanged(filePath, content, tracked, overrides)) modified.push(filePath);
       }
 
       return { added, modified, removed };
@@ -4287,6 +4338,7 @@ export class ExtractionOrchestrator {
     }
 
     // Find added and modified files
+    const overrides = loadExtensionOverrides(this.rootDir);
     for (const filePath of currentFiles) {
       const fullPath = path.join(this.rootDir, filePath);
       let content: string | null;
@@ -4307,7 +4359,7 @@ export class ExtractionOrchestrator {
 
       if (!tracked) {
         added.push(filePath);
-      } else if (tracked.contentHash !== contentHash) {
+      } else if (tracked.contentHash !== contentHash || this.parseLanguageChanged(filePath, content, tracked, overrides)) {
         modified.push(filePath);
       }
     }

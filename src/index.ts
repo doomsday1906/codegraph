@@ -135,6 +135,16 @@ export interface IndexOptions {
   verbose?: boolean;
   /** Watcher fast path: reconcile ONLY these project-relative paths (see ExtractionOrchestrator.sync). */
   paths?: string[];
+  /**
+   * Force a full filesystem reconcile: scan the whole tree against the
+   * effective scope (`.gitignore`, `codegraph.json` include/exclude and
+   * extension overrides) instead of taking the Git candidate fast path,
+   * which cannot see scope-only changes. Unchanged files keep their stored
+   * extraction when content and selected parser are unchanged. Requires a
+   * complete index built by the current extraction version — anything else
+   * is refused (see `assertFullReconcileQualified`). `paths` is ignored.
+   */
+  fullReconcile?: boolean;
 }
 
 /**
@@ -828,7 +838,31 @@ export class CodeGraph {
     }
   }
 
+  /**
+   * Qualification for a forced full filesystem reconcile (`--full-reconcile`
+   * on the CLI, `fullReconcile` here). Reusing stored extraction is only
+   * proved when the index is COMPLETE and was built by the CURRENT
+   * extraction version: an older/newer engine's rows may have a different
+   * shape than today's extractor produces, and an `indexing`/`partial`/
+   * `failed` index is not the healthy copy this route is for. Anything
+   * else — including an index that predates stamping — is refused before
+   * any write, with the full rebuild (`codegraph index`) as the fallback.
+   */
+  private assertFullReconcileQualified(): void {
+    const { extractionVersion } = this.getIndexBuildInfo();
+    const state = this.getIndexState();
+    if (extractionVersion !== EXTRACTION_VERSION || state !== 'complete') {
+      throw new Error(
+        `Full filesystem reconcile refused: this index is not a complete index built by the current engine ` +
+        `(built with extraction version ${extractionVersion ?? 'unknown'}, current ${EXTRACTION_VERSION}; ` +
+        `index state ${state ?? 'unknown'}). Reusable extraction is only proved for a complete index built by ` +
+        `extraction version ${EXTRACTION_VERSION}. Run "codegraph index" to rebuild it, then retry.`
+      );
+    }
+  }
+
   async sync(options: IndexOptions = {}): Promise<SyncResult> {
+    if (options.fullReconcile) this.assertFullReconcileQualified();
     return this.indexMutex.withLock(async () => {
       try {
         this.fileLock.acquire();
@@ -910,15 +944,25 @@ export class CodeGraph {
         // timer-driven PASSIVE checkpoints ran, and a query-pool reader could
         // pin frames while the WAL grew without a bound.
         const backpressure = walValve ? () => walValve!.backpressure() : undefined;
+        // A forced full reconcile ignores any scoped paths: the scan, not a
+        // caller-supplied list, is the ground truth for this route.
+        if (options.fullReconcile) options = { ...options, paths: undefined };
         const requestWantsFullReconcile = !options.paths || options.paths.length === 0;
+        const forceFullReconcile = options.fullReconcile === true;
         const sourceSizeLimitChanged = this.orchestrator.sourceSizeLimitChanged();
-        const wantsFullReconcile = requestWantsFullReconcile || sourceSizeLimitChanged;
+        const wantsFullReconcile = requestWantsFullReconcile || forceFullReconcile || sourceSizeLimitChanged;
         // `sync` is also the ordinary CLI catch-up after a lane copies an
         // existing index. When the indexed commit is still in this repository
         // and the retained dirty set is valid, Git gives the complete candidate
         // set without walking every source file. The regular per-path reconcile
         // below remains authoritative for scope, existence and content hashes.
-        const tryGitSync = requestWantsFullReconcile && !sourceSizeLimitChanged && !this.pendingFullReconcile;
+        // A forced full reconcile (`forceFullReconcile`) never takes that Git
+        // path: Git candidates cannot see effective-scope changes (a
+        // force-included ignored file, an exclusion, a parser override),
+        // which is exactly what this route exists to recheck. The filesystem
+        // scan below is authoritative; unchanged content+parser files are
+        // still skipped by stat/hash, so no rebuild writes are paid for them.
+        const tryGitSync = requestWantsFullReconcile && !forceFullReconcile && !sourceSizeLimitChanged && !this.pendingFullReconcile;
         let fullReconcile = wantsFullReconcile && !tryGitSync;
         const gitState = this.orchestrator.beginGitIndexState(fullReconcile);
         let syncPaths = fullReconcile ? undefined : options.paths;

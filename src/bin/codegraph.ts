@@ -995,7 +995,8 @@ program
   .command('sync [path]')
   .description('Sync changes since last index')
   .option('-q, --quiet', 'Suppress output (for git hooks)')
-  .action(async (pathArg: string | undefined, options: { quiet?: boolean }) => {
+  .option('--full-reconcile', 'Recheck the whole project on disk against the current files and settings, reusing unchanged extraction instead of rebuilding (refuses indexes not built complete by the current extraction version; run "codegraph index" for those)')
+  .action(async (pathArg: string | undefined, options: { quiet?: boolean; fullReconcile?: boolean }) => {
     const projectPath = resolveProjectPath(pathArg);
 
     try {
@@ -1011,7 +1012,7 @@ program
 
       try {
         if (options.quiet) {
-          await cg.sync();
+          await cg.sync({ fullReconcile: options.fullReconcile === true });
           return;
         }
 
@@ -1023,6 +1024,7 @@ program
 
         const result = await cg.sync({
           onProgress: progress.onProgress,
+          fullReconcile: options.fullReconcile === true,
         }).finally(() => progress.stop());
 
         const totalChanges = result.filesAdded + result.filesModified + result.filesRemoved;

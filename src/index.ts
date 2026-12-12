@@ -847,6 +847,12 @@ export class CodeGraph {
    * `failed` index is not the healthy copy this route is for. Anything
    * else — including an index that predates stamping — is refused before
    * any write, with the full rebuild (`codegraph index`) as the fallback.
+   *
+   * Call site matters: `sync` invokes this under the acquired file lock,
+   * after `reopenReplacedDatabase`, so the metadata it reads is the actual
+   * database file now at the path — never the handle a long-lived instance
+   * opened before the file was replaced. Refusal propagates through the
+   * sync `finally`, which releases the lock and WAL valve.
    */
   private assertFullReconcileQualified(): void {
     const { extractionVersion } = this.getIndexBuildInfo();
@@ -862,7 +868,6 @@ export class CodeGraph {
   }
 
   async sync(options: IndexOptions = {}): Promise<SyncResult> {
-    if (options.fullReconcile) this.assertFullReconcileQualified();
     return this.indexMutex.withLock(async () => {
       try {
         this.fileLock.acquire();
@@ -930,6 +935,11 @@ export class CodeGraph {
         walValve.start();
       }
       try {
+        // Full-reconcile qualification, checked under the acquired lock and
+        // after any replaced-database reopen above, before the first write
+        // (beginGitIndexState's metadata update below). Refusal throws
+        // through the finally, releasing lock and valve.
+        if (options.fullReconcile) this.assertFullReconcileQualified();
         // Captured BEFORE the sync runs: the sync's own incremental writes
         // populate vocab rows for the files it touches, so an end-of-sync
         // emptiness check would see "non-empty" and skip the backfill forever,
@@ -960,8 +970,11 @@ export class CodeGraph {
         // path: Git candidates cannot see effective-scope changes (a
         // force-included ignored file, an exclusion, a parser override),
         // which is exactly what this route exists to recheck. The filesystem
-        // scan below is authoritative; unchanged content+parser files are
-        // still skipped by stat/hash, so no rebuild writes are paid for them.
+        // scan below is authoritative; on this route unchanged extraction is
+        // proved by read+hash+parser comparison (verifyUnchanged), so no
+        // rebuild writes are paid for files that prove unchanged — while
+        // same-size/mtime edits and removed parser overrides cannot slip
+        // through the ordinary stat shortcut.
         const tryGitSync = requestWantsFullReconcile && !forceFullReconcile && !sourceSizeLimitChanged && !this.pendingFullReconcile;
         let fullReconcile = wantsFullReconcile && !tryGitSync;
         const gitState = this.orchestrator.beginGitIndexState(fullReconcile);
@@ -1093,7 +1106,8 @@ export class CodeGraph {
             }, completeGitSync, completeGitSync && gitState.stamp ? gitState.stamp : scopedGitDiffBase,
             (filePath) => resolutionReusedFiles.add(filePath),
             (filePath) => semanticNoopFiles.add(filePath),
-            (filePath) => lineScopedSynthesisFiles.add(filePath));
+            (filePath) => lineScopedSynthesisFiles.add(filePath),
+            forceFullReconcile);
           const durableRebindNames = [...new Set([...pendingRebindNames, ...(synced.definitionDelta ?? [])])];
           if (durableRebindNames.length > 0) {
             this.queries.setMetadata('pending_rebind_names', JSON.stringify(durableRebindNames));

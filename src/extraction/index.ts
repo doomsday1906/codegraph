@@ -3899,7 +3899,17 @@ export class ExtractionOrchestrator {
     referenceDiffBase?: string,
     onResolutionReuse?: (filePath: string) => void,
     onSemanticNoop?: (filePath: string) => void,
-    onLineScopedChange?: (filePath: string) => void
+    onLineScopedChange?: (filePath: string) => void,
+    /**
+     * Explicit full-reconcile qualification: prove content and effective
+     * parser for every tracked file before reusing its extraction — the
+     * size/mtime shortcut is not taken, so a same-size edit with preserved
+     * timestamps and a removed/changed parser override are both caught by
+     * the read+hash+detect check below. Oversize files keep the stamp
+     * contract and are never read. Only the opt-in `--full-reconcile`
+     * route sets this; ordinary and scoped sync keep the cheap pre-filter.
+     */
+    verifyUnchanged = false
   ): Promise<SyncResult> {
     await initGrammars(); // Initialize WASM runtime (grammars loaded lazily below)
     const startTime = Date.now();
@@ -4046,6 +4056,12 @@ export class ExtractionOrchestrator {
       // change that preserves both exactly is the blind spot every mtime-based
       // incremental tool accepts; `index --force` is the escape hatch. Git bumps
       // mtime on every file it writes during checkout/merge, so pulls are caught.)
+      // The explicit full-reconcile route (`verifyUnchanged`) does NOT take
+      // this shortcut: it exists to prove reuse, so every tracked file falls
+      // through to the read+hash+full-detection check below — which also
+      // catches a removed parser override (path-only detection cannot judge
+      // that without content) and content-detected languages. Oversize files
+      // still never have their bytes read (stamp contract below).
       if (tracked) {
         // An explicit extension override is provable from the path alone:
         // when it no longer selects the stored parser, the size/mtime
@@ -4054,13 +4070,13 @@ export class ExtractionOrchestrator {
         // the new parser even though its bytes never changed. (Without an
         // override, a content-derived stored language — Flow `.js`, a C++
         // `.h` — cannot be judged path-only, and unchanged size+mtime
-        // stands as the accepted pre-filter.)
+        // stands as the accepted pre-filter on ordinary syncs.)
         const trackedExt = filePath.substring(filePath.lastIndexOf('.')).toLowerCase();
         const overrideMismatch = syncOverrides[trackedExt] !== undefined &&
           detectLanguage(filePath, undefined, syncOverrides) !== tracked.language;
         try {
           const stat = fs.statSync(fullPath);
-          if (!overrideMismatch && stat.size === tracked.size && Math.floor(stat.mtimeMs) === Math.floor(tracked.modifiedAt) &&
+          if (!verifyUnchanged && !overrideMismatch && stat.size === tracked.size && Math.floor(stat.mtimeMs) === Math.floor(tracked.modifiedAt) &&
               (stat.size > this.maxSourceFileSizeBytes) === !!tracked.errors?.some(e => e.code === 'size_exceeded')) {
             continue;
           }

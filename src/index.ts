@@ -854,9 +854,7 @@ export class CodeGraph {
    * opened before the file was replaced. Refusal propagates through the
    * sync `finally`, which releases the lock and WAL valve.
    */
-  private assertFullReconcileQualified(): void {
-    const { extractionVersion } = this.getIndexBuildInfo();
-    const state = this.getIndexState();
+  private static checkFullReconcileEligibility(extractionVersion: number | null, state: string | null): void {
     if (extractionVersion !== EXTRACTION_VERSION || state !== 'complete') {
       throw new Error(
         `Full filesystem reconcile refused: this index is not a complete index built by the current engine ` +
@@ -864,6 +862,70 @@ export class CodeGraph {
         `index state ${state ?? 'unknown'}). Reusable extraction is only proved for a complete index built by ` +
         `extraction version ${EXTRACTION_VERSION}. Run "codegraph index" to rebuild it, then retry.`
       );
+    }
+  }
+
+  private assertFullReconcileQualified(): void {
+    const { extractionVersion } = this.getIndexBuildInfo();
+    CodeGraph.checkFullReconcileEligibility(extractionVersion, this.getIndexState());
+  }
+
+  /**
+   * Qualify the database FILE at `projectRoot` without opening it writable.
+   * A writable open is itself a mutation (journal_mode=WAL switch, schema
+   * migration, bulk-load heal in DatabaseConnection.open), so the explicit
+   * route must reject unavailable or ineligible metadata BEFORE any
+   * writable open/repair touches the actual database — a refusal must
+   * leave an ineligible copied index exactly as found. The read-only open
+   * skips the journal switch and returns before migration/heal. Both
+   * callers hold the existing file lock: `openForFullReconcile` across
+   * peek+open, and `sync` across peek+reopen of a replaced database.
+   */
+  static assertFullReconcileQualifiedOnDisk(projectRoot: string): void {
+    const dbPath = getDatabasePath(path.resolve(projectRoot));
+    let conn: DatabaseConnection | undefined;
+    let extractionVersion: number | null = null;
+    let state: string | null = null;
+    try {
+      conn = DatabaseConnection.open(dbPath, { readOnly: true });
+      const queries = new QueryBuilder(conn.getDb());
+      const rawVersion = queries.getMetadata('indexed_with_extraction_version');
+      const parsed = rawVersion != null ? parseInt(rawVersion, 10) : NaN;
+      extractionVersion = Number.isFinite(parsed) ? parsed : null;
+      state = queries.getMetadata('index_state');
+    } catch (err) {
+      throw new Error(
+        `Full filesystem reconcile refused: this index database is unavailable or unreadable ` +
+        `(${err instanceof Error ? err.message : String(err)}). Reusable extraction is only proved for a ` +
+        `complete index built by extraction version ${EXTRACTION_VERSION}. ` +
+        `Run "codegraph index" to rebuild it, then retry.`
+      );
+    } finally {
+      conn?.close();
+    }
+    CodeGraph.checkFullReconcileEligibility(extractionVersion, state);
+  }
+
+  /**
+   * Open for the explicit `--full-reconcile` route: qualify the on-disk
+   * index read-only and open it writable while holding the EXISTING
+   * cross-process file lock, so the file qualified is the file opened —
+   * a cooperating writer (another CLI/index/sync) cannot swap the
+   * database between the peek and the writable open. The lock is released
+   * as soon as the open returns; `sync()` then re-acquires its own lock
+   * and its under-lock gate (plus the replaced-database peek) covers any
+   * swap after the open. Refusal propagates with the lock released and
+   * the ineligible index untouched.
+   */
+  static async openForFullReconcile(projectRoot: string): Promise<CodeGraph> {
+    const resolvedRoot = path.resolve(projectRoot);
+    const lock = new FileLock(path.join(getCodeGraphDir(resolvedRoot), 'codegraph.lock'));
+    lock.acquire();
+    try {
+      CodeGraph.assertFullReconcileQualifiedOnDisk(resolvedRoot);
+      return await CodeGraph.open(resolvedRoot);
+    } finally {
+      lock.release();
     }
   }
 
@@ -875,6 +937,19 @@ export class CodeGraph {
         throw new LockUnavailableError(
           `Sync could not acquire the file lock; retry when the index is available. ${err instanceof Error ? err.message : String(err)}`
         );
+      }
+      // Explicit route + replaced database: qualify the ACTUAL file at the
+      // path read-only BEFORE the writable reopen below can mutate it
+      // (journal switch/migration/heal inside DatabaseConnection.open).
+      // Ineligible or unavailable replacements refuse here, lock released;
+      // eligible ones fall through to the reopen and the under-lock gate.
+      if (options.fullReconcile && this.db.isReplacedOnDisk()) {
+        try {
+          CodeGraph.assertFullReconcileQualifiedOnDisk(this.projectRoot);
+        } catch (err) {
+          this.fileLock.release();
+          throw err;
+        }
       }
       // A full rebuild in another process (`codegraph index` → recreate)
       // unlinks the database and creates a new file at the same path. A

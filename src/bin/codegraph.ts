@@ -1008,7 +1008,15 @@ program
       }
 
       const { default: CodeGraph } = await loadCodeGraph();
-      const cg = await CodeGraph.open(projectPath);
+      // Explicit route: qualify the on-disk index read-only BEFORE any
+      // writable open — a writable open mutates the database
+      // (journal_mode=WAL, migration, heal) even when sync then refuses,
+      // and an ineligible copied index must be left exactly as found.
+      // openForFullReconcile holds the existing file lock across the
+      // peek and the open, so the file qualified is the file opened.
+      const cg = options.fullReconcile === true
+        ? await CodeGraph.openForFullReconcile(projectPath)
+        : await CodeGraph.open(projectPath);
 
       try {
         if (options.quiet) {

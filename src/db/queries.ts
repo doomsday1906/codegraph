@@ -4380,6 +4380,38 @@ export class QueryBuilder {
     return out;
   }
 
+  /**
+   * Resolved `imports` edges bound to their own import-declaration node: the
+   * path reference named the specifier (its refName stamp equals the target
+   * import node's name, in the same file) because no indexed file answered
+   * for it when it resolved. When the target file later appears, fresh
+   * resolution binds that reference to the file node instead — these are
+   * the edges a sync must re-open to converge (see
+   * ExtractionOrchestrator.resurrectPlaceholderImportEdges).
+   */
+  getPlaceholderImportEdges(): Array<Edge & { edgeId: number; sourceFilePath: string; sourceLanguage: Language }> {
+    const rows = this.db
+      .prepare(
+        `SELECT e.*, src.file_path AS source_file_path, src.language AS source_language
+           FROM edges e
+           JOIN nodes tgt ON tgt.id = e.target
+           JOIN nodes src ON src.id = e.source
+          WHERE e.kind = 'imports'
+            AND tgt.kind = 'import'
+            AND tgt.file_path = src.file_path
+            AND e.source <> e.target
+            AND json_extract(e.metadata, '$.refName') = tgt.name
+            AND (e.provenance IS NULL OR e.provenance != 'heuristic')`
+      )
+      .all() as Array<EdgeRow & { source_file_path: string; source_language: Language }>;
+    return rows.map((row) => ({
+      ...rowToEdge(row),
+      edgeId: row.id,
+      sourceFilePath: row.source_file_path,
+      sourceLanguage: row.source_language,
+    }));
+  }
+
   /** Delete edges by primary key — the rebind pass's half of a re-resolution. */
   deleteEdgesByIds(edgeIds: number[]): number {
     if (edgeIds.length === 0) return 0;

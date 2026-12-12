@@ -1531,6 +1531,17 @@ export class ReferenceResolver {
    * liveness-watchdog thread (#850/#1091) and a retry set is unbounded when
    * a large edit lands many popular symbol names at once.
    */
+  /**
+   * Whether a module specifier resolves to an indexed file today, and which
+   * project-relative file that is — the import resolver's path answer
+   * without resolving anything. Sync's placeholder-import re-open uses it
+   * to ask whether an edge bound to its own import declaration while the
+   * target file was absent can now bind to the real file node.
+   */
+  resolveImportSpecifierTarget(specifier: string, fromFile: string, language: Language): string | null {
+    return resolveImportPath(specifier, fromFile, language, this.context);
+  }
+
   async resolveAndPersistListYielding(refs: UnresolvedReference[]): Promise<ResolutionResult> {
     const prerequisites = refs.filter(ReferenceResolver.isPrerequisite);
     if (prerequisites.length > 0 && prerequisites.length < refs.length) {

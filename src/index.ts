@@ -1230,7 +1230,21 @@ export class CodeGraph {
         // `definitionDelta` is empty for a body-only edit, so the overwhelmingly
         // common sync pays one branch. CODEGRAPH_NO_REBIND=1 disables it.
         const rebindNames = [...new Set([...pendingRebindNames, ...(result.definitionDelta ?? [])])];
-        if (rebindNames.length > 0 && process.env.CODEGRAPH_NO_REBIND !== '1') {
+        const rebindEnabled = process.env.CODEGRAPH_NO_REBIND !== '1';
+        // A file this sync ADDED can also answer for `imports` references
+        // that resolved to their own import-declaration node while the file
+        // was absent (impact: forced-include and exclude->re-include scope
+        // changes). Those edges are resolved rows, so neither the
+        // failed-ref retry nor the definition-delta rebind above revisits
+        // them; re-open the ones whose specifier now resolves to an
+        // indexed file and resolve them with the rest of this block.
+        const placeholderRefs = rebindEnabled && result.filesAdded > 0
+          ? this.orchestrator.resurrectPlaceholderImportEdges(
+              (result.changedFilePaths ?? []).filter((filePath) => !resolutionReusedFiles.has(filePath)),
+              (specifier, fromFile, language) => this.resolver.resolveImportSpecifierTarget(specifier, fromFile, language)
+            )
+          : [];
+        if ((rebindNames.length > 0 || placeholderRefs.length > 0) && rebindEnabled) {
           const tRebind = Date.now();
           const rebound = this.orchestrator.resurrectStaleResolutionEdges(
             rebindNames,
@@ -1246,13 +1260,14 @@ export class CodeGraph {
             const old = references.get(key);
             if (!old || (old.rowId == null && ref.rowId != null)) references.set(key, ref);
           }
+          for (const ref of placeholderRefs) references.set(keyForReference(ref), ref);
           if (references.size > 0) {
             await this.resolver.resolveAndPersistListYielding([...references.values()]);
           }
           logSyncWriteDelta('sync-rebind');
           if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
             console.error(
-              `[phase-timing] sync-rebind: ${Date.now() - tRebind}ms (${rebindNames.length} changed names, ${rebound.count} edges re-opened, ${references.size} direct refs)`
+              `[phase-timing] sync-rebind: ${Date.now() - tRebind}ms (${rebindNames.length} changed names, ${rebound.count} edges re-opened, ${placeholderRefs.length} placeholder imports re-opened, ${references.size} direct refs)`
             );
           }
         }

@@ -3825,6 +3825,44 @@ export class ExtractionOrchestrator {
   }
 
   /**
+   * Re-open `imports` edges that resolved to their own import-declaration
+   * node while the target file was not indexed (ignored, excluded, or not
+   * yet present). A fresh index built with the file present binds the same
+   * path reference to the file node, so a sync that ADDS the file must
+   * rebind these placeholder edges or its graph keeps an `imports` edge
+   * into the importing file that no rebuild produces — while the symbol
+   * `imports`/`calls` edges from the paired name reference already
+   * converge through the failed-ref retry. Only edges whose specifier
+   * resolves to a now-indexed file (per the caller's resolver predicate)
+   * are re-opened; each is replaced durably by its original reference
+   * (same reconstruction rule as {@link resurrectRefFromDroppedEdge}) for
+   * the caller to resolve in this sync. Sources in files this sync
+   * re-extracted are skipped — their references were just resolved fresh.
+   */
+  resurrectPlaceholderImportEdges(
+    changedFilePaths: string[],
+    resolveSpecifier: (specifier: string, fromFile: string, language: Language) => string | null
+  ): UnresolvedReference[] {
+    const alreadyFresh = new Set(changedFilePaths);
+    const edgeIds: number[] = [];
+    const refs: UnresolvedReference[] = [];
+    for (const e of this.queries.getPlaceholderImportEdges()) {
+      if (alreadyFresh.has(e.sourceFilePath)) continue;
+      const ref = resurrectRefFromDroppedEdge(e);
+      if (!ref) continue; // no stamp — never delete what we cannot restore
+      const resolvedFile = resolveSpecifier(ref.referenceName, e.sourceFilePath, e.sourceLanguage);
+      if (!resolvedFile || resolvedFile === e.sourceFilePath) continue;
+      if (!this.queries.getFileByPath(resolvedFile)) continue;
+      edgeIds.push(e.edgeId);
+      refs.push(ref);
+    }
+    if (refs.length > 0) {
+      this.queries.replaceResolutionEdgesWithUnresolvedRefs(edgeIds, refs);
+    }
+    return refs;
+  }
+
+  /**
    * Sync the index with the current file state.
    *
    * Change detection is filesystem-based, never git: a (size, mtime) stat

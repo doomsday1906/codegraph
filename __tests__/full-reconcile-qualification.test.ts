@@ -98,17 +98,23 @@ describe('full-reconcile qualification proves parser and content', INDEXING_TIME
     );
     write('codegraph.json', JSON.stringify({}));
 
+    // Stamp the helper with a whole-second mtime BEFORE indexing: a
+    // fractional-ms timestamp can round-trip through utimes 1ms low on some
+    // filesystems, which would make "restored" nondeterministic.
+    const helperPath = path.join(testDir, 'helper.ts');
+    const wholeSecond = new Date(1_700_000_000_000);
+    fs.utimesSync(helperPath, wholeSecond, wholeSecond);
+
     cg = CodeGraph.initSync(testDir);
     await cg.indexAll();
     expect(cg.getNodesByName('alpha')).toHaveLength(1);
 
-    const helperPath = path.join(testDir, 'helper.ts');
     const stat = fs.statSync(helperPath);
     const edited = fs.readFileSync(helperPath, 'utf-8').replace('alpha', 'omega');
     expect(edited.length).toBe(fs.readFileSync(helperPath, 'utf-8').length);
     fs.writeFileSync(helperPath, edited);
     // Restore the exact indexed timestamps: size+mtime now say "unchanged".
-    fs.utimesSync(helperPath, stat.atime, stat.mtime);
+    fs.utimesSync(helperPath, wholeSecond, wholeSecond);
     expect(fs.statSync(helperPath).size).toBe(stat.size);
     expect(Math.floor(fs.statSync(helperPath).mtimeMs)).toBe(Math.floor(stat.mtimeMs));
 

@@ -40,10 +40,11 @@ import { spawn, StdioOptions } from 'child_process';
 import { resolveServerRoot, getCodeGraphDir } from '../directory';
 import { StdioTransport } from './transport';
 import type { MCPEngine } from './engine';
-import type { Daemon, DaemonHello } from './daemon';
+import type { Daemon } from './daemon';
 import type { MCPSession } from './session';
-import { clearStaleDaemonArtifacts } from './daemon-registry';
-import { connectWithHello, runLocalHandshakeProxy } from './proxy';
+import { clearStaleDaemonArtifacts, stopOlderDaemon } from './daemon-registry';
+import { connectWithHello, DAEMON_HELLO_TIMEOUT_MS, runLocalHandshakeProxy } from './proxy';
+import { CodeGraphPackageJsonPath, CodeGraphPackageVersion } from './version';
 import {
   readWriterLock,
   assertNoRebuild,
@@ -53,6 +54,7 @@ import {
 } from './writer-lock';
 import {
   canProbeDaemonIdentity,
+  daemonOptOutSet,
   decodeLockInfo,
   getDaemonPidPath,
   getDaemonSocketCandidates,
@@ -86,12 +88,26 @@ const DIRECT_QUERY_POOL_MAX = 2;
 const DAEMON_INTERNAL_ENV = 'CODEGRAPH_DAEMON_INTERNAL';
 
 /**
+ * Env var naming the launcher that holds the project's writer slot for the
+ * daemon it spawns, after stopping an older one (#2335). That daemon takes the
+ * slot over instead of finding it held.
+ */
+const DAEMON_HANDOVER_ENV = 'CODEGRAPH_DAEMON_HANDOVER';
+
+/**
  * Retries for the detached daemon arbitrating the O_EXCL lock against a racing
  * sibling. Tiny — the lock resolves on the first round in practice; the retries
  * only cover clearing a genuinely stale (dead-pid) lockfile.
  */
 const TAKEOVER_MAX_RETRIES = 5;
 const TAKEOVER_RETRY_DELAY_MS = 100;
+
+/**
+ * How long a daemon the writer slot is held for (#2335) waits out a racing
+ * candidate that took the daemon lock first. That candidate cannot get the
+ * slot, so it leaves; this bounds a wait that never ends.
+ */
+const HANDOVER_CANDIDATE_WAIT_MS = 5_000;
 
 /**
  * A fallback that serves reads without a watcher or a writer lock (#1963).
@@ -138,30 +154,89 @@ function makeFallbackEngine(root: string): MCPEngine {
   if (existing && isProcessAlive(existing.pid)) {
     return readOnlyFallback(`live daemon PID ${existing.pid} holds the project lock`);
   }
+  // This session's own install was upgraded or removed underneath it (#2335):
+  // its code no longer loads whole, so as the project's writer it would only
+  // keep a daemon from the current install from starting. Its daemon exits
+  // for the same reason, which is how it got here.
+  const installed = installedRuntimeIdentity();
+  if ((installed !== null && installed !== CodeGraphRuntimeIdentity) ||
+      (CodeGraphPackageVersion !== '0.0.0-unknown' &&
+       loadDaemon().installChangedReason(CodeGraphPackageJsonPath, CodeGraphPackageVersion) !== null)) {
+    return readOnlyFallback('this session\'s CodeGraph install was upgraded or removed; restart the session to use the current one');
+  }
   return new (loadEngine().MCPEngine)({ writerLockRoot: root, queryPool: true, queryPoolDefaultMax: DIRECT_QUERY_POOL_MAX });
 }
 
 /**
- * How long a launcher waits for a freshly-spawned daemon to bind its socket
- * before giving up and running in-process. The daemon binds the socket *before*
- * the (backgrounded) engine/grammar warm-up, so this only needs to cover node
- * process startup. 60 × 100ms = 6s of headroom for a cold/slow box; on the
- * common path the socket appears within a few rounds.
+ * How long a launcher waits for a freshly-spawned daemon to answer before
+ * giving up and running in-process. The daemon binds the socket *before* the
+ * (backgrounded) engine/grammar warm-up, so this only needs to cover node
+ * process startup: 6s of headroom for a cold/slow box; on the common path the
+ * socket appears within a few rounds.
+ *
+ * A budget of wall time, not a count of probes. A process that holds the pipe
+ * but never says hello — in practice a daemon whose main thread is blocked —
+ * makes every probe wait out its whole hello timeout, so the old 240 probes
+ * held a session's first tool call for about 12 minutes. Spent, the session is
+ * served in-process exactly as when the daemon never binds, and the proxy keeps
+ * retrying with backoff (#2277): a daemon its liveness watchdog kills (60s by
+ * default) is replaced by the next retry, never bypassed for good.
  */
+const DAEMON_CONNECT_BUDGET_MS = 6_000;
 // Poll finely (25ms) so the proxy attaches the instant the freshly-spawned
 // daemon binds, instead of waiting up to a coarse 100ms after — shaves the
-// cold-start handshake (the window the headless agent races). Same ~6s total
-// give-up budget (240 × 25ms), just finer granularity; socket-connect probes
-// are cheap. Paired with deferring the CodeGraph load (engine.ts) off the bind
-// path, this narrows the "No such tool available" race window.
-const DAEMON_CONNECT_MAX_RETRIES = 240;
+// cold-start handshake (the window the headless agent races); socket-connect
+// probes are cheap. Paired with deferring the CodeGraph load (engine.ts) off the
+// bind path, this narrows the "No such tool available" race window.
 const DAEMON_CONNECT_RETRY_DELAY_MS = 25;
 
-/** Whether `CODEGRAPH_NO_DAEMON` was set to a truthy value. */
-function daemonOptOutSet(): boolean {
-  const raw = process.env.CODEGRAPH_NO_DAEMON;
-  if (!raw) return false;
-  return raw !== '0' && raw.toLowerCase() !== 'false';
+/**
+ * Probe the daemon's socket candidates in order (the in-project path first);
+ * the first that answers wins. With a `deadline`, no hello wait runs past it.
+ * The connect and the clock are injectable for tests.
+ */
+export async function connectAnyDaemonCandidate(
+  candidates: readonly string[],
+  deadline = Infinity,
+  connect: typeof connectWithHello = connectWithHello,
+  now: () => number = Date.now,
+): Promise<Awaited<ReturnType<typeof connectWithHello>>> {
+  for (const candidate of candidates) {
+    const left = deadline - now();
+    if (left <= 0) return null;
+    const s = await connect(candidate, CodeGraphRuntimeIdentity, Math.min(DAEMON_HELLO_TIMEOUT_MS, left));
+    // A wrong-version daemon IS up — definitive; propagate so the caller
+    // replaces it (an older release) or serves in-process instead of
+    // spawning + polling for 6s. Don't keep probing fallbacks past it.
+    if (s) return s;
+  }
+  return null;
+}
+
+/**
+ * Probe for a daemon every `retryDelayMs` until one answers or `budgetMs` of
+ * wall time is spent. `probe` gets the deadline, and caps its own hello wait to
+ * it. Resolves the socket, or null once the budget is spent, a daemon of
+ * another version answers, or one can't prove it runs as this user. The clock
+ * is injectable for tests.
+ */
+export async function pollForDaemon<S>(
+  probe: (deadline: number) => Promise<S | 'older-version' | 'version-mismatch' | 'unproven' | null>,
+  budgetMs: number = DAEMON_CONNECT_BUDGET_MS,
+  retryDelayMs: number = DAEMON_CONNECT_RETRY_DELAY_MS,
+  clock: { now(): number; sleep(ms: number): Promise<void> } = { now: Date.now, sleep },
+): Promise<S | null> {
+  const deadline = clock.now() + budgetMs;
+  for (;;) {
+    await clock.sleep(retryDelayMs);
+    if (clock.now() >= deadline) return null;
+    const answer = await probe(deadline);
+    // Another version answering, older or not, waits for the next retry: one
+    // replacement per attempt, so this can never loop. One that can't prove it
+    // runs as this user gets no session; it serves in-process.
+    if (answer === 'older-version' || answer === 'version-mismatch' || answer === 'unproven') return null;
+    if (answer) return answer;
+  }
 }
 
 /** Whether this process was spawned to BE the detached daemon. */
@@ -229,6 +304,10 @@ export function watchdogProgressPaths(root: string | null): { progressPaths?: st
  * spawned `process.cwd()` is already realpath'd) and one that passed a
  * symlinked `rootUri` would otherwise hash to different sockets and silently
  * fail to share the daemon.
+ *
+ * A root in a sensitive folder (`~/.ssh`, `~/.config`, `/etc`, …) resolves to
+ * null like a missing one: the session runs in-process with no default
+ * project, and no daemon, lock or socket is set up in that folder.
  */
 function resolveDaemonRoot(explicitPath: string | null): string | null {
   const candidate = explicitPath ?? process.cwd();
@@ -246,9 +325,10 @@ function resolveDaemonRoot(explicitPath: string | null): string | null {
  * `process.execArgv` (carries `--liftoff-only`, so the daemon never re-execs)
  * and `process.argv[1]` (this script). The spawned process self-arbitrates the
  * O_EXCL lock, so racing launchers may each spawn one — losers exit and every
- * launcher proxies through the single winner.
+ * launcher proxies through the single winner. `handover` tells the daemon this
+ * launcher holds the writer slot for it (see {@link DAEMON_HANDOVER_ENV}).
  */
-function spawnDetachedDaemon(root: string): void {
+function spawnDetachedDaemon(root: string, handover = false): void {
   const scriptPath = process.argv[1];
   if (!scriptPath) {
     // No resolvable CLI entry point to re-invoke — let the caller fall back to
@@ -276,6 +356,8 @@ function spawnDetachedDaemon(root: string): void {
     // A session that outlived an upgrade starts the installed release's daemon, which it can attach to.
     const launcher = InstalledLauncher !== null && installedRuntimeIdentity() !== CodeGraphRuntimeIdentity ? InstalledLauncher : null;
     const args = ['serve', '--mcp', '--path', root];
+    if (handover) env[DAEMON_HANDOVER_ENV] = String(process.pid);
+    else delete env[DAEMON_HANDOVER_ENV];
     const child = spawn(
       launcher ?? process.execPath,
       launcher ? args : [...process.execArgv, scriptPath, ...args],
@@ -286,6 +368,12 @@ function spawnDetachedDaemon(root: string): void {
         env,
       },
     );
+    // An upgrade can delete the install this launcher runs from — its daemon
+    // then exits (#2335) and a respawn finds no executable. spawn reports that
+    // as an asynchronous 'error' event, which would crash this process if
+    // nobody listened. No daemon binds either way; the caller's poll gives up
+    // and the session is served in-process.
+    child.on('error', () => { /* no daemon — see above */ });
     child.unref();
   } finally {
     // The child holds its own dup of the log fd now; the launcher doesn't need it.
@@ -296,18 +384,73 @@ function spawnDetachedDaemon(root: string): void {
 }
 
 /**
- * As the installed release, stop a superseded release's daemon so this project
- * shares one current daemon instead of serving every new session in-process.
- * Its own sessions keep working: they re-attach to the installed daemon.
+ * How long a launcher replacing an older daemon waits for one that is partway
+ * through its shutdown, past the stop's own 3s wait. Tool calls are held
+ * meanwhile, so it is short: a daemon that takes longer leaves the session
+ * served in-process until the proxy's next retry (#2277) finds it gone.
  */
-const retiredDaemons = new Set<number>();
-function retireSupersededDaemon(hello: DaemonHello): boolean {
-  if (installedRuntimeIdentity() !== CodeGraphRuntimeIdentity || hello.pid <= 0 || hello.pid === process.pid) return false;
-  if (retiredDaemons.has(hello.pid)) return true;
-  try { process.kill(hello.pid, 'SIGTERM'); } catch { return false; }
-  retiredDaemons.add(hello.pid);
-  process.stderr.write(`[CodeGraph MCP] Stopped daemon pid ${hello.pid} of superseded release ${hello.codegraph}.\n`);
-  return true;
+const OLDER_DAEMON_SHUTDOWN_GRACE_MS = 5_000;
+
+/**
+ * Stop the daemon serving `root` from an older install so the caller can start
+ * one from this install (#2335). A daemon keeps the code it started with: one
+ * that outlived an upgrade went on loading grammars from the removed install
+ * and wrote every file it re-indexed as empty, and as the project's writer it
+ * kept every newer session from syncing. {@link stopOlderDaemon} finds it by
+ * the project lock, verifies it, and never stops one of the same, a newer or an
+ * unknown version. `answered` says an older daemon answered this launcher's
+ * own probe. Resolves `stopped` (this launcher now holds the project's writer
+ * slot for the daemon it starts next), `none` (no older daemon holds the
+ * project), or `kept` (one does, unverified or still shutting down).
+ */
+async function replaceOlderDaemon(root: string, answered: boolean): Promise<'stopped' | 'none' | 'kept'> {
+  const result = await stopOlderDaemon(root, CodeGraphPackageVersion, {
+    shutdownGraceMs: OLDER_DAEMON_SHUTDOWN_GRACE_MS,
+  });
+  // No older daemon in the lock (none, or already replaced), or it had exited.
+  if (!result || result.outcome === 'not-running') return 'none';
+  const daemon = result.version
+    ? `the CodeGraph ${result.version} daemon (pid ${result.pid})`
+    : 'an older CodeGraph daemon';
+  if (result.outcome === 'term' || result.outcome === 'kill') {
+    process.stderr.write(
+      `[CodeGraph MCP] Stopped ${daemon} serving this project; starting one from this install (${CodeGraphPackageVersion}).\n`
+    );
+    return 'stopped';
+  }
+  if (result.outcome === 'still-running') {
+    process.stderr.write(`[CodeGraph MCP] Asked ${daemon} serving this project to stop, but it has not exited yet.\n`);
+  } else if (answered) {
+    process.stderr.write(
+      `[CodeGraph MCP] Found ${daemon} serving this project but could not verify it, so left it running; serving this session in-process.\n`
+    );
+  }
+  return 'kept';
+}
+
+/**
+ * Wait out the daemon candidate `pid` holding the daemon lock while launcher
+ * `handoverFrom` holds the writer slot for this daemon (#2335): the candidate
+ * cannot get the slot, so it releases the lock and exits. Resolves true once
+ * `pid` no longer holds the lock; false at once when no slot is held for this
+ * daemon, and false when that stops being so or the wait runs out.
+ */
+async function outwaitCandidate(root: string, handoverFrom: number | null, pid: number): Promise<boolean> {
+  const heldForUs = (): boolean => {
+    const writer = readWriterLock(root);
+    return handoverFrom !== null && writer?.pid === handoverFrom && writer.mode === 'handover';
+  };
+  if (!heldForUs()) return false;
+  process.stderr.write(`[CodeGraph daemon] Waiting for daemon candidate pid ${pid} to give up the lock; the writer lock is held for this daemon.\n`);
+  const deadline = Date.now() + HANDOVER_CANDIDATE_WAIT_MS;
+  while (Date.now() < deadline) {
+    if (!heldForUs()) return false;
+    let holder: number | undefined;
+    try { holder = decodeLockInfo(fs.readFileSync(getDaemonPidPath(root), 'utf8'))?.pid; } catch { holder = undefined; }
+    if (holder !== pid || !loadDaemon().isProcessAlive(pid)) return true;
+    await sleep(25);
+  }
+  return false;
 }
 
 /**
@@ -332,6 +475,8 @@ export class MCPServer {
   // Worker-thread liveness watchdog (#850). Long-lived modes only; SIGKILLs the
   // process if the main thread wedges in a non-yielding sync loop.
   private livenessWatchdog: WatchdogHandle | null = null;
+  // Direct mode arms the watchdog when work begins (#3250); set once it has.
+  private livenessWatchdogArmed = false;
   // PPID watchdog baseline — from the CLI entry's earliest-possible capture
   // (early-ppid.ts). Capturing here (construction) already lost the race when
   // the launcher was killed during module loading (#1185).
@@ -467,7 +612,15 @@ export class MCPServer {
       this.writerLockRoot = writerRoot;
     }
 
-    this.engine = new (loadEngine().MCPEngine)({ queryPool: true, queryPoolDefaultMax: DIRECT_QUERY_POOL_MAX });
+    this.engine = new (loadEngine().MCPEngine)({
+      queryPool: true,
+      queryPoolDefaultMax: DIRECT_QUERY_POOL_MAX,
+      // The liveness watchdog is a process of its own. Start it when this
+      // session first opens a project or serves a tool call, not at launch:
+      // a client that only lists the tools, which is what most sessions in a
+      // folder with no index do, never needs one (#3250).
+      onWorkBegins: () => this.armLivenessWatchdog(),
+    });
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { MCPSession } = require('./session') as typeof import('./session');
     const transport = new StdioTransport({ exitOnClose: false, onClose: () => { void this.stop(); } });
@@ -504,6 +657,18 @@ export class MCPServer {
     this.mode = 'direct';
     this.installSignalHandlers();
     this.installPpidWatchdog();
+  }
+
+  /**
+   * Arm the direct session's liveness watchdog, the first time its engine
+   * starts work (#3250). A launch with `--path` gets here during startup,
+   * because its engine opens the project at once; a launch in a folder with
+   * no index, on its first tool call or when the client names an indexed
+   * project.
+   */
+  private armLivenessWatchdog(): void {
+    if (this.livenessWatchdogArmed || this.stopped) return;
+    this.livenessWatchdogArmed = true;
     this.livenessWatchdog = installMainThreadWatchdog(watchdogProgressPaths(resolveDaemonRoot(this.projectPath)));
   }
 
@@ -520,13 +685,25 @@ export class MCPServer {
     // In daemon mode stderr IS `.codegraph/daemon.log`; stamp every line so
     // kills/restarts can be placed in time (#1431 — the log was undatable).
     timestampStderrLines();
+    // A launcher never starts a daemon for a sensitive folder (see
+    // resolveDaemonRoot). One started by hand for such a folder leaves rather
+    // than take the folder's locks and serve it.
+    const refusal = resolveServerRoot(this.projectPath ?? process.cwd()).refusal;
+    if (refusal) {
+      process.stderr.write(`[CodeGraph daemon] ${refusal}; exiting.\n`);
+      process.exit(0);
+    }
     const root = resolveDaemonRoot(this.projectPath) ?? this.projectPath ?? process.cwd();
     const { Daemon, clearStaleDaemonLock, isProcessAlive, tryAcquireDaemonLock } = loadDaemon();
+    // Read once and dropped, so nothing this daemon spawns inherits it.
+    const handoverPid = Number(process.env[DAEMON_HANDOVER_ENV]);
+    const handoverFrom = Number.isInteger(handoverPid) && handoverPid > 0 ? handoverPid : null;
+    delete process.env[DAEMON_HANDOVER_ENV];
     for (let attempt = 0; attempt < TAKEOVER_MAX_RETRIES; attempt++) {
       const lock = tryAcquireDaemonLock(root);
 
       if (lock.kind === 'acquired') {
-        const daemon = new Daemon(root);
+        const daemon = new Daemon(root, { handoverFrom });
         await daemon.start();
         this.daemon = daemon;
         this.mode = 'daemon';
@@ -556,6 +733,9 @@ export class MCPServer {
           stillStarting ||
           await probeDaemonIdentity(existing)
         ) {
+          // A daemon the writer slot is held for outwaits a candidate still
+          // starting in its way, which cannot get the slot and leaves (#2335).
+          if (stillStarting && await outwaitCandidate(root, handoverFrom, existing.pid)) continue;
           process.stderr.write(
             `[CodeGraph daemon] Another daemon (pid ${existing.pid}) already holds the lock; exiting.\n`
           );
@@ -587,7 +767,8 @@ export class MCPServer {
   /**
    * Proxy mode (the common case). Serve the MCP handshake LOCALLY for instant
    * tool registration, forwarding tool calls to the shared daemon — which is
-   * connected in the background (probed, then spawned + polled if absent) so the
+   * connected in the background (probed, then spawned + polled if absent; one of
+   * an older release is stopped first, #2335) so the
    * handshake never waits ~600ms on it. Runs until the host disconnects; the
    * proxy falls back to an in-process engine if the daemon never binds, so this
    * never wedges a session.
@@ -600,31 +781,38 @@ export class MCPServer {
     // bound with zero coordination. The in-project candidate is tried first, so a
     // normal repo pays nothing extra (it connects on the very first probe).
     const candidates = getDaemonSocketCandidates(root);
-    const connectAnyCandidate = async (): Promise<Awaited<ReturnType<typeof connectWithHello>>> => {
-      for (const candidate of candidates) {
-        const s = await connectWithHello(candidate, undefined, { onMismatch: retireSupersededDaemon });
-        // A wrong-version daemon IS up — definitive; propagate so the caller
-        // serves in-process instead of spawning + polling for 6s. Don't keep
-        // probing fallbacks past it.
-        if (s === 'version-mismatch') return s;
-        if (s) return s;
-      }
-      return null;
-    };
+    const connectAnyCandidate = (deadline?: number) => connectAnyDaemonCandidate(candidates, deadline);
     const getDaemonSocket = async () => {
       // Fast path: a daemon may already be listening (on either candidate).
       const probe = await connectAnyCandidate();
       if (probe === 'version-mismatch') return null; // definitive — serve in-process, don't poll for 6s
-      if (probe) return probe;
-      // None reachable — spawn one (detached) and poll for its bind.
-      spawnDetachedDaemon(root);
-      for (let attempt = 0; attempt < DAEMON_CONNECT_MAX_RETRIES; attempt++) {
-        await sleep(DAEMON_CONNECT_RETRY_DELAY_MS);
-        const s = await connectAnyCandidate();
-        if (s === 'version-mismatch') return null;
-        if (s) return s;
+      // Something of this version answers where the daemon listens but can't
+      // prove it runs as this user: no session goes through it, and none is
+      // spawned to fight it for the socket. Serve in-process.
+      if (probe === 'unproven') return null;
+      if (probe && probe !== 'older-version') return probe;
+      // A daemon of an older release answered — or none did, while the project
+      // lock may still name one on a socket we don't probe (on Windows, daemons
+      // before #2278 named their pipe after the root as typed). Either way it
+      // makes way for one from this install (#2335).
+      const answered = probe === 'older-version';
+      // Maintained releases are immutable and may have ongoing clients. A
+      // compatible authenticated daemon is reused; a different live daemon
+      // retains its writer slot and this proxy retries through read-only mode.
+      const older = InstalledLauncher ? 'none' : await replaceOlderDaemon(root, answered);
+      if (InstalledLauncher && answered) return null;
+      if (older === 'kept' && answered) return null;
+      // None reachable — spawn one (detached) and poll for its bind. After a
+      // replacement this launcher holds the writer slot for it meanwhile.
+      try {
+        spawnDetachedDaemon(root, older === 'stopped');
+        // Null when nothing answered in time — never bound, or a holder that
+        // never says hello: the proxy serves this session in-process.
+        return await pollForDaemon(connectAnyCandidate);
+      } finally {
+        // The new daemon has taken the slot over, or never came; a no-op unless still ours.
+        if (older === 'stopped') releaseWriterLock(root);
       }
-      return null; // never bound — the proxy serves this session in-process
     };
     await runLocalHandshakeProxy({ getDaemonSocket, makeEngine: () => makeFallbackEngine(root), root });
   }

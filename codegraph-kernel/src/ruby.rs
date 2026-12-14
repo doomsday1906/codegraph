@@ -17,13 +17,14 @@
 
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
-    RefRow, StrRef, Tables, FLAG_IS_EXPORTED, FUNCTION_REF_CODE, NONE, NONE_STR,
+    RefRow, StrRef, Tables, FLAG_IS_EXPORTED, FLAG_IS_STATIC, FUNCTION_REF_CODE, NONE, NONE_STR,
     REF_FLAG_FILE_PATH,
 };
 use crate::docstring::preceding_docstring;
 use crate::ids;
 use crate::textutil as util;
 use regex::Regex;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use tree_sitter::{Node, Parser};
@@ -97,6 +98,9 @@ struct Extra {
     docstring: Option<String>,
     signature: Option<String>,
     visibility: Option<u8>,
+    /// The isStatic hook (languages/ruby.ts): set on every def, true for a
+    /// class method (is_class_method).
+    is_static: Option<bool>,
 }
 
 struct ValueScope<'t> {
@@ -116,7 +120,7 @@ struct Cand {
 pub struct Walker<'t> {
     src: &'t str,
     file_path: &'t str,
-    line_starts: Vec<usize>,
+    line_starts: util::LineStarts,
     arena: Arena,
     node_id_allocator: ids::NodeIdAllocator,
     tables: Tables,
@@ -128,6 +132,9 @@ pub struct Walker<'t> {
     fs_values: HashMap<String, u32>,
     fs_value_counts: HashMap<String, u32>,
     value_scopes: Vec<ValueScope<'t>>,
+    /// For each parent, the last method whose visibility was worked out and what it was:
+    /// (parent's id) -> (that method's start byte, its visibility). See `visibility_of`.
+    visibility_seen: RefCell<HashMap<usize, (usize, u8)>>,
 }
 
 pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
@@ -137,9 +144,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language(ruby) failed: {e}"))?;
-    let tree = parser
-        .parse(source, None)
-        .ok_or_else(|| "parser returned null tree".to_string())?;
+    let tree = crate::parse_budget::parse(&mut parser, source)?;
     if tree.root_node().has_error() {
         return Err("defer: parse tree contains errors — wasm recovery is canonical".to_string());
     }
@@ -159,6 +164,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
         fs_values: HashMap::new(),
         fs_value_counts: HashMap::new(),
         value_scopes: Vec::new(),
+        visibility_seen: RefCell::new(HashMap::new()),
     };
 
     let line_count = source.bytes().filter(|b| *b == b'\n').count() as u32 + 1;
@@ -208,6 +214,21 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
 impl<'t> Walker<'t> {
     fn text(&self, node: Node) -> &'t str {
         &self.src[node.byte_range()]
+    }
+    /// rubyConstructedClass (tree-sitter.ts): the class a call receiver
+    /// constructs, as written — `Foo` for `Foo.new(key)`, `Billing::Card` for
+    /// `Billing::Card.new`, `::Foo` for `::Foo.new`; None for any other
+    /// receiver, a `new` on a value (`klass.new`) among them.
+    fn constructed_class(&self, receiver: Node) -> Option<&'t str> {
+        if receiver.kind() != "call" {
+            return None;
+        }
+        let method = receiver.child_by_field_name("method")?;
+        let made = receiver.child_by_field_name("receiver")?;
+        if self.text(method) != "new" || !is_constant_path(made) {
+            return None;
+        }
+        Some(self.text(made))
     }
     fn line_of(&self, node: Node) -> u32 {
         node.start_position().row as u32 + 1
@@ -283,10 +304,15 @@ impl<'t> Walker<'t> {
         let id_ref = self.arena.put(&id);
         let doc_ref = opt_str(&mut self.arena, extra.docstring.as_deref());
         let sig_ref = opt_str(&mut self.arena, extra.signature.as_deref());
+        // No isExported/isAsync hooks; isStatic only for defs.
+        let mut flags = BoolFlags::default();
+        if let Some(v) = extra.is_static {
+            flags.set(FLAG_IS_STATIC, v);
+        }
         let row = self.tables.push_node(&NodeRow {
             kind: node_kind_index(kind).unwrap(),
             visibility: extra.visibility.unwrap_or(0),
-            flags: BoolFlags::default(), // no isExported/isAsync/isStatic hooks
+            flags,
             start_line,
             end_line,
             start_column: self.col_of(node),
@@ -345,11 +371,9 @@ impl<'t> Walker<'t> {
         if let Some(name_node) = node.child_by_field_name("name") {
             return self.text(name_node).to_string();
         }
-        for i in 0..node.named_child_count() {
-            if let Some(c) = node.named_child(i) {
-                if matches!(c.kind(), "identifier" | "type_identifier" | "simple_identifier" | "constant") {
-                    return self.text(c).to_string();
-                }
+        for c in node.named_children(&mut node.walk()) {
+            if matches!(c.kind(), "identifier" | "type_identifier" | "simple_identifier" | "constant") {
+                return self.text(c).to_string();
             }
         }
         "<anonymous>".to_string()
@@ -361,22 +385,51 @@ impl<'t> Walker<'t> {
     /// Bug-for-bug: a BARE `private` line parses as identifier (invisible),
     /// and a matching call poisons every later sibling def regardless of
     /// ruby's actual arg-scoped semantics.
+    ///
+    /// The walk stops at the method it last answered for under the same parent
+    /// and takes that answer: nothing between the two changed it. Without that,
+    /// every method walked back over every sibling before it, and a class or a
+    /// file of seven thousand methods took twelve seconds over this alone.
     fn visibility_of(&self, node: Node) -> u8 {
+        let parent = node.parent().map_or(0, |p| p.id());
+        let start = node.start_byte();
+        // Only a method further down than the remembered one may lean on it.
+        let seen = self
+            .visibility_seen
+            .borrow()
+            .get(&parent)
+            .copied()
+            .filter(|(at, _)| *at < start);
+        let mut visibility = 1; // public
         let mut sibling = node.prev_named_sibling();
         while let Some(s) = sibling {
+            if let Some((at, known)) = seen {
+                if s.start_byte() <= at {
+                    visibility = known;
+                    break;
+                }
+            }
             if s.kind() == "call" {
                 if let Some(method) = s.child_by_field_name("method") {
-                    match self.text(method) {
-                        "private" => return 2,
-                        "protected" => return 3,
-                        "public" => return 1,
-                        _ => {}
+                    let decided = match self.text(method) {
+                        "private" => Some(2),
+                        "protected" => Some(3),
+                        "public" => Some(1),
+                        _ => None,
+                    };
+                    if let Some(decided) = decided {
+                        visibility = decided;
+                        break;
                     }
                 }
             }
             sibling = s.prev_named_sibling();
         }
-        1 // public
+        let mut memo = self.visibility_seen.borrow_mut();
+        if memo.get(&parent).is_none_or(|(at, _)| *at < start) {
+            memo.insert(parent, (start, visibility));
+        }
+        visibility
     }
 
     // --- the visitNode hook (languages/ruby.ts:19-76) ---------------------------
@@ -402,8 +455,7 @@ impl<'t> Walker<'t> {
                         let implements = edge_kind_index("implements").unwrap();
                         let line = self.line_of(node);
                         let col = self.col_of(node);
-                        for i in 0..args.named_child_count() {
-                            let Some(arg) = args.named_child(i) else { continue };
+                        for arg in args.named_children(&mut args.walk()) {
                             // `Mod` is constant, `Foo::Bar` is scope_resolution;
                             // `extend self` / dynamic args are skipped. Unlike
                             // every other extraction ref, the hook sets
@@ -442,10 +494,8 @@ impl<'t> Walker<'t> {
         };
         self.stack.push(Scope { row, kind: "module", name });
         if let Some(body) = node.child_by_field_name("body") {
-            for i in 0..body.named_child_count() {
-                if let Some(c) = body.named_child(i) {
-                    self.visit_node(c);
-                }
+            for c in body.named_children(&mut body.walk()) {
+                self.visit_node(c);
             }
         }
         self.stack.pop();
@@ -510,10 +560,8 @@ impl<'t> Walker<'t> {
         // `uninterpreted`, operator_assignment: no branch — recursed.
 
         if !skip_children {
-            for i in 0..node.named_child_count() {
-                if let Some(c) = node.named_child(i) {
-                    self.visit_node(c);
-                }
+            for c in node.named_children(&mut node.walk()) {
+                self.visit_node(c);
             }
         }
     }
@@ -566,10 +614,8 @@ impl<'t> Walker<'t> {
             return;
         }
 
-        for i in 0..node.named_child_count() {
-            if let Some(c) = node.named_child(i) {
-                self.visit_for_calls_and_structure(c);
-            }
+        for c in node.named_children(&mut node.walk()) {
+            self.visit_for_calls_and_structure(c);
         }
     }
 
@@ -615,6 +661,7 @@ impl<'t> Walker<'t> {
             docstring: preceding_docstring(node, self.src),
             signature: None, // no getSignature hook
             visibility: Some(self.visibility_of(node)),
+            is_static: Some(is_class_method(node)),
         };
         let Some(row) = self.create_node("function", &name, node, extra) else { return };
         // (ruby ∉ TYPE_ANNOTATION_LANGUAGES; decorators are a structural no-op)
@@ -633,6 +680,7 @@ impl<'t> Walker<'t> {
             docstring: preceding_docstring(node, self.src),
             signature: None,
             visibility: Some(self.visibility_of(node)),
+            is_static: Some(is_class_method(node)),
         };
         let Some(row) = self.create_node("method", &name, node, extra) else { return };
         self.stack.push(Scope { row, kind: "method", name });
@@ -649,6 +697,7 @@ impl<'t> Walker<'t> {
             docstring: preceding_docstring(node, self.src),
             signature: None,
             visibility: Some(self.visibility_of(node)),
+            ..Extra::default()
         };
         let Some(row) = self.create_node("class", &name, node, extra) else { return };
 
@@ -656,8 +705,7 @@ impl<'t> Walker<'t> {
         // text (scope_resolution / even `Struct.new(:a)` expressions verbatim),
         // positioned at the type child.
         let extends_kind = edge_kind_index("extends").unwrap();
-        for i in 0..node.named_child_count() {
-            let Some(child) = node.named_child(i) else { continue };
+        for child in node.named_children(&mut node.walk()) {
             if child.kind() == "superclass" {
                 if let Some(target) = child.named_child(0) {
                     let tname = self.text(target).to_string();
@@ -670,10 +718,8 @@ impl<'t> Walker<'t> {
         // Bodiless `class X; end` has no body field → the class node itself
         // is walked (name/superclass children revisit harmlessly).
         let body = node.child_by_field_name("body").unwrap_or(node);
-        for i in 0..body.named_child_count() {
-            if let Some(c) = body.named_child(i) {
-                self.visit_node(c);
-            }
+        for c in body.named_children(&mut body.walk()) {
+            self.visit_node(c);
         }
         self.stack.pop();
     }
@@ -692,7 +738,7 @@ impl<'t> Walker<'t> {
         }
         let name = self.text(left).to_string();
         let signature = right.map(|r| util::init_signature(self.text(r)));
-        self.create_node("variable", &name, node, Extra { docstring, signature, visibility: None });
+        self.create_node("variable", &name, node, Extra { docstring, signature, ..Extra::default() });
     }
 
     /// extractImport — every non-body `call` lands here (importTypes:['call']).
@@ -815,15 +861,21 @@ impl<'t> Walker<'t> {
         let skip = matches!(receiver_name, "self" | "super");
         let callee = if skip {
             method_name.to_string()
+        } else if let Some(class_name) = self.constructed_class(receiver) {
+            // A call on what `Foo.new(…)` made: `new Foo().m`, not the
+            // receiver's text with its arguments in it (#684).
+            format!("new {class_name}().{method_name}")
         } else {
             format!("{receiver_name}.{method_name}")
         };
         self.push_ref(caller, &callee, calls_kind, line, col);
 
-        // Capitalized constant receiver (`Klass.static_call`, `RETRY_MAX.times`)
-        // → an ADDITIONAL references ref at the RECEIVER's position.
-        // (scope_resolution receivers get none — type ≠ constant.)
-        if !skip && receiver.kind() == "constant" {
+        // Capitalized constant receiver (`Klass.static_call`, `RETRY_MAX.times`),
+        // or one written with its namespace (`Billing::ChargeCard.call`,
+        // `::Foo.call` — #2503) → an ADDITIONAL references ref at the
+        // RECEIVER's position, under the receiver as written. A path through
+        // a value (`obj::Thing`, `self.class::LIMIT`) names no constant.
+        if !skip && is_constant_path(receiver) {
             self.push_ref_at(
                 caller,
                 &receiver_name.to_string(),
@@ -853,10 +905,8 @@ impl<'t> Walker<'t> {
         let mut values: Vec<Node> = Vec::new();
         match mode {
             Mode::Args => {
-                for i in 0..node.named_child_count() {
-                    if let Some(c) = node.named_child(i) {
-                        values.push(c);
-                    }
+                for c in node.named_children(&mut node.walk()) {
+                    values.push(c);
                 }
             }
             Mode::PairValue => {
@@ -888,10 +938,8 @@ impl<'t> Walker<'t> {
         }
         match v.kind() {
             "block_argument" => {
-                for i in 0..v.named_child_count() {
-                    if let Some(c) = v.named_child(i) {
-                        self.normalize_fn_ref_value(c, from, depth + 1);
-                    }
+                for c in v.named_children(&mut v.walk()) {
+                    self.normalize_fn_ref_value(c, from, depth + 1);
                 }
             }
             "call" => {
@@ -965,10 +1013,8 @@ impl<'t> Walker<'t> {
             return;
         }
         self.maybe_capture_fn_refs(node);
-        for i in 0..node.named_child_count() {
-            if let Some(c) = node.named_child(i) {
-                self.scan_fn_ref_subtree(c, depth + 1);
-            }
+        for c in node.named_children(&mut node.walk()) {
+            self.scan_fn_ref_subtree(c, depth + 1);
         }
     }
 
@@ -1044,23 +1090,19 @@ impl<'t> Walker<'t> {
                             *decl_counts.entry(nm).or_insert(0) += 1;
                         }
                     } else {
-                        for i in 0..left.named_child_count() {
-                            if let Some(c) = left.named_child(i) {
-                                if c.kind() == "identifier" {
-                                    let nm = self.text(c);
-                                    if targets.contains_key(nm) {
-                                        *decl_counts.entry(nm).or_insert(0) += 1;
-                                    }
+                        for c in left.named_children(&mut left.walk()) {
+                            if c.kind() == "identifier" {
+                                let nm = self.text(c);
+                                if targets.contains_key(nm) {
+                                    *decl_counts.entry(nm).or_insert(0) += 1;
                                 }
                             }
                         }
                     }
                 }
             }
-            for i in 0..n.named_child_count() {
-                if let Some(c) = n.named_child(i) {
-                    dstack.push(c);
-                }
+            for c in n.named_children(&mut n.walk()) {
+                dstack.push(c);
             }
         }
         let shadowed: Vec<String> = decl_counts
@@ -1111,13 +1153,40 @@ impl<'t> Walker<'t> {
                         }
                     }
                 }
-                for i in 0..n.named_child_count() {
-                    if let Some(c) = n.named_child(i) {
-                        stack.push(c);
-                    }
+                for c in n.named_children(&mut n.walk()) {
+                    stack.push(c);
                 }
             }
         }
+    }
+}
+
+/// A constant, or a `scope_resolution` path of constants (`A::B::C`, a
+/// top-level `::A` / `::A::B`): what Ruby reads as a constant (isRubyConstantPath).
+fn is_constant_path(node: Node) -> bool {
+    match node.kind() {
+        "constant" => true,
+        "scope_resolution" => {
+            node.child_by_field_name("name").map_or(false, |n| n.kind() == "constant")
+                && node.child_by_field_name("scope").map_or(true, is_constant_path)
+        }
+        _ => false,
+    }
+}
+
+/// isRubyClassMethod (languages/ruby.ts): `def self.x` / `def Widget.x` (a
+/// singleton_method), or a `def` inside `class << self`.
+fn is_class_method(node: Node) -> bool {
+    match node.kind() {
+        "singleton_method" => true,
+        "method" => {
+            let mut parent = node.parent();
+            if parent.map_or(false, |p| p.kind() == "body_statement") {
+                parent = parent.and_then(|p| p.parent());
+            }
+            parent.map_or(false, |p| p.kind() == "singleton_class")
+        }
+        _ => false,
     }
 }
 

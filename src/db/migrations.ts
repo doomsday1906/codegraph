@@ -5,11 +5,12 @@
  */
 
 import { SqliteDatabase } from './sqlite-adapter';
+import { referenceNameTail, MEMBER_TAIL_SQL, MODULE_PARKED_SQL } from './reference-tail';
 
 /**
  * Current schema version
  */
-export const CURRENT_SCHEMA_VERSION = 15;
+export const CURRENT_SCHEMA_VERSION = 19;
 
 /**
  * Migration definition
@@ -108,8 +109,9 @@ const migrations: Migration[] = [
       // DDL only — instant on any size database (the row-churn hazards of #1067
       // don't apply). The table starts EMPTY on migrated databases; `sync`
       // detects that over a populated graph and backfills batched+yielding
-      // (CodeGraph.rebuildNameSegmentVocab), and any full index rebuilds it
-      // from scratch. Keep the definition in lockstep with schema.sql.
+      // (CodeGraph.rebuildNameSegmentVocab), and a full index into a fresh
+      // database fills it from scratch. Keep the definition in lockstep with
+      // schema.sql.
       db.exec(`
         CREATE TABLE IF NOT EXISTS name_segment_vocab (
           segment TEXT NOT NULL,
@@ -218,7 +220,162 @@ const migrations: Migration[] = [
   },
   {
     version: 12,
-    description: 'Reduce redundant node and unresolved-reference indexes',
+    description: 'Retry a failed import when sync adds the file it names: path tails and failed-import indexes',
+    up: (db) => {
+      // Partial over failed imports, so both stay small. Keep the definitions
+      // in lockstep with schema.sql.
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_unresolved_failed_import_tail ON unresolved_refs(reference_kind, name_tail) WHERE status = 'failed' AND reference_kind = 'imports';
+        CREATE INDEX IF NOT EXISTS idx_unresolved_failed_import_name ON unresolved_refs(reference_kind, reference_name) WHERE status = 'failed' AND reference_kind = 'imports';
+      `);
+      // A path import parked before this version carries its dotted tail —
+      // the extension or a path fragment — which no file's keys match.
+      // Rewrite it to the path tail a failed import is parked under now.
+      // Idempotent: a rewritten tail rewrites to itself.
+      const update = db.prepare('UPDATE unresolved_refs SET name_tail = ? WHERE id = ?');
+      const rows = db
+        .prepare("SELECT id, reference_name, name_tail FROM unresolved_refs WHERE status = 'failed' AND reference_kind = 'imports' AND reference_name LIKE '%/%'")
+        .all() as Array<{ id: number; reference_name: string; name_tail: string }>;
+      for (const row of rows) {
+        const tail = referenceNameTail(row.reference_name, 'imports');
+        if (tail !== row.name_tail) update.run(tail, row.id);
+      }
+    },
+  },
+  {
+    version: 13,
+    description: 'Retry a failed path reference when sync adds the file it names: file-name tails',
+    up: (db) => {
+      // A path reference parked before this version — a Liquid
+      // `snippets/price.liquid` — carries its extension as its tail, which no
+      // node is named. Rewrite it to the file name a failed path reference is
+      // parked under now. Idempotent: a rewritten tail rewrites to itself.
+      const update = db.prepare('UPDATE unresolved_refs SET name_tail = ? WHERE id = ?');
+      const rows = db
+        .prepare("SELECT id, reference_name, name_tail FROM unresolved_refs WHERE status = 'failed' AND reference_kind = 'references' AND reference_name LIKE '%/%.%'")
+        .all() as Array<{ id: number; reference_name: string; name_tail: string }>;
+      for (const row of rows) {
+        const tail = referenceNameTail(row.reference_name, 'references');
+        if (tail !== row.name_tail) update.run(tail, row.id);
+      }
+    },
+  },
+  {
+    version: 14,
+    description: 'Retry a failed route module reference when sync adds or changes its file: module tails',
+    up: (db) => {
+      // A route's reference to the module it lazily loads, parked before this
+      // version — React Router's `lazy-import:./pages/Team`, Vue Router's and
+      // Angular's `import:./home/home.component#HomeComponent`, each also
+      // behind `layout:` — carries a fragment of its path as its tail
+      // ('/pages/Team', 'component#HomeComponent'), which no file's keys
+      // match. Rewrite it to the module tail it is parked under now.
+      // Idempotent: a rewritten tail rewrites to itself.
+      //
+      // Each prefix is a range of idx_unresolved_name. The `+` keeps the
+      // planner off idx_unresolved_status, which it otherwise picks although
+      // 'failed' is nearly every row: on vscode's index that read 830K rows,
+      // about a second, to select none.
+      const update = db.prepare('UPDATE unresolved_refs SET name_tail = ? WHERE id = ?');
+      const rows = db
+        .prepare(`SELECT id, reference_name, reference_kind, name_tail FROM unresolved_refs
+          WHERE (reference_name GLOB 'lazy-import:*' OR reference_name GLOB 'import:*' OR reference_name GLOB 'layout:*')
+            AND +status = 'failed' AND +reference_kind IN ('references', 'calls')`)
+        .all() as Array<{ id: number; reference_name: string; reference_kind: string; name_tail: string }>;
+      for (const row of rows) {
+        const tail = referenceNameTail(row.reference_name, row.reference_kind);
+        if (tail !== row.name_tail) update.run(tail, row.id);
+      }
+    },
+  },
+  {
+    version: 15,
+    description: 'Retry a failed reference through an import binding by its whole name: module-tail name index',
+    up: (db) => {
+      // A failed reference through an import binding the module declares
+      // under another name is parked under the module's key from this
+      // version on, and still looked up by its whole name. Rows parked before
+      // keep the tail their name gives, which the name lookup already finds;
+      // a re-index parks them under their modules. Keep the definition in
+      // lockstep with schema.sql.
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_unresolved_failed_module_name ON unresolved_refs(status, reference_name) WHERE status = 'failed' AND name_tail GLOB 'module:*';
+      `);
+    },
+  },
+  {
+    version: 16,
+    description: 'Retry a failed member reference through an import binding by its member: module-tail member index',
+    up: (db) => {
+      // A failed member reference through an import binding (`store.get`) is
+      // parked under the module's key from this version on, and still looked
+      // up by its member, the tail its name gives. Rows parked before keep
+      // that tail, which the tail lookup already finds; a re-index parks
+      // them under their modules. Keep the definition in lockstep with
+      // schema.sql: the expression is MEMBER_TAIL_SQL.
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_unresolved_failed_module_member ON unresolved_refs(status, ${MEMBER_TAIL_SQL}) WHERE ${MODULE_PARKED_SQL};
+      `);
+    },
+  },
+  {
+    version: 17,
+    description: 'Add object_members: the names of object-literal members that have no node, for search by name (#3408)',
+    up: (db) => {
+      // DDL only, instant on a database of any size. The table starts EMPTY on
+      // a migrated database: its rows are written with the nodes they belong
+      // to, so a full index fills it and a sync fills it for the files it
+      // re-reads. Until then a search finds what it found before. Keep the
+      // definitions in lockstep with schema.sql.
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS object_members (
+          id INTEGER PRIMARY KEY,
+          owner TEXT NOT NULL UNIQUE,
+          lines TEXT NOT NULL,
+          names TEXT NOT NULL,
+          FOREIGN KEY (owner) REFERENCES nodes(id) ON DELETE CASCADE
+        );
+      `);
+      // The text index over it, where this build of SQLite has FTS5 (#1532).
+      // Without it the names are stored and no search reads them.
+      try {
+        db.exec(`
+          CREATE VIRTUAL TABLE IF NOT EXISTS object_members_fts USING fts5(
+            names,
+            content='object_members',
+            content_rowid='id',
+            detail=none,
+            columnsize=0
+          );
+          CREATE TRIGGER IF NOT EXISTS object_members_ai AFTER INSERT ON object_members BEGIN
+            INSERT INTO object_members_fts(rowid, names) VALUES (NEW.id, NEW.names);
+          END;
+          CREATE TRIGGER IF NOT EXISTS object_members_ad AFTER DELETE ON object_members BEGIN
+            INSERT INTO object_members_fts(object_members_fts, rowid, names) VALUES ('delete', OLD.id, OLD.names);
+          END;
+        `);
+      } catch {
+        // No FTS5 in this build.
+      }
+    },
+  },
+  {
+    version: 18,
+    description: 'Reconcile parked references from maintained indexes',
+    up: (db) => {
+      // The previous fork and upstream allocated 12–15 independently.
+      // Their tail rewrites are idempotent and must also reach fork indexes
+      // that had already passed those version numbers. Their pending-only
+      // index distinguishes them from the original upstream migrations.
+      if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'idx_unresolved_pending'").get()) return;
+      for (const migration of migrations) {
+        if (migration.version >= 12 && migration.version <= 15) migration.up(db);
+      }
+    },
+  },
+  {
+    version: 19,
+    description: 'Reduce redundant graph and unresolved-reference indexes',
     up: (db) => {
       // idx_nodes_file_line and idx_unresolved_from_name have file_path and
       // from_node_id as their respective leftmost columns, so SQLite can use
@@ -226,71 +383,11 @@ const migrations: Migration[] = [
       // adds a second B-tree update to each node/ref mutation.
       db.exec(`
         DROP INDEX IF EXISTS idx_nodes_file_path;
+        DROP INDEX IF EXISTS idx_edges_provenance;
         DROP INDEX IF EXISTS idx_unresolved_from_node;
         DROP INDEX IF EXISTS idx_unresolved_status;
         CREATE INDEX IF NOT EXISTS idx_unresolved_pending
           ON unresolved_refs(id) WHERE status = 'pending';
-      `);
-    },
-  },
-  {
-    version: 13,
-    description: 'Drop the unused edge provenance index',
-    up: (db) => {
-      // Provenance-filtered resolution reads are already constrained by the
-      // source or target edge indexes. The standalone index has no query path
-      // that reads it and adds another B-tree write to every edge mutation.
-      db.exec('DROP INDEX IF EXISTS idx_edges_provenance');
-    },
-  },
-  {
-    version: 14,
-    description: 'Avoid rebuilding FTS rows for node metadata-only updates',
-    up: (db) => {
-      // Line shifts and other graph-only metadata edits update nodes without
-      // changing their indexed text. Recreate the trigger with the same
-      // text-column predicate as schema.sql so those changes do not tokenize,
-      // delete, and reinsert unchanged full-text rows on every incremental sync.
-      db.exec(`
-        DROP TRIGGER IF EXISTS nodes_au;
-        CREATE TRIGGER nodes_au
-        AFTER UPDATE OF id, name, qualified_name, docstring, signature ON nodes
-        WHEN OLD.id IS NOT NEW.id
-          OR OLD.name IS NOT NEW.name
-          OR OLD.qualified_name IS NOT NEW.qualified_name
-          OR OLD.docstring IS NOT NEW.docstring
-          OR OLD.signature IS NOT NEW.signature
-        BEGIN
-          INSERT INTO nodes_fts(nodes_fts, rowid, id, name, qualified_name, docstring, signature)
-          VALUES ('delete', OLD.rowid, OLD.id, OLD.name, OLD.qualified_name, OLD.docstring, OLD.signature);
-          INSERT INTO nodes_fts(rowid, id, name, qualified_name, docstring, signature)
-          VALUES (NEW.rowid, NEW.id, NEW.name, NEW.qualified_name, NEW.docstring, NEW.signature);
-        END;
-      `);
-    },
-  },
-  {
-    version: 15,
-    description: 'Skip FTS rewrites for node ID-only changes',
-    up: (db) => {
-      // Node IDs include source line numbers. A line shift changes IDs even
-      // when the searchable name, qualified name, docs and signature are
-      // unchanged. Re-tokenizing those potentially large text fields for an
-      // identity-only change rewrites far more than the changed graph rows.
-      db.exec(`
-        DROP TRIGGER IF EXISTS nodes_au;
-        CREATE TRIGGER nodes_au
-        AFTER UPDATE OF id, name, qualified_name, docstring, signature ON nodes
-        WHEN OLD.name IS NOT NEW.name
-          OR OLD.qualified_name IS NOT NEW.qualified_name
-          OR OLD.docstring IS NOT NEW.docstring
-          OR OLD.signature IS NOT NEW.signature
-        BEGIN
-          INSERT INTO nodes_fts(nodes_fts, rowid, id, name, qualified_name, docstring, signature)
-          VALUES ('delete', OLD.rowid, OLD.id, OLD.name, OLD.qualified_name, OLD.docstring, OLD.signature);
-          INSERT INTO nodes_fts(rowid, id, name, qualified_name, docstring, signature)
-          VALUES (NEW.rowid, NEW.id, NEW.name, NEW.qualified_name, NEW.docstring, NEW.signature);
-        END;
       `);
     },
   },
@@ -322,6 +419,16 @@ function recordMigration(db: SqliteDatabase, version: number, description: strin
 
 /**
  * Run all pending migrations
+ *
+ * Another process may be opening the same index right now and running them
+ * too (#2980), so `fromVersion`, read before, can be out of date by the time a
+ * migration runs. Each one runs in a transaction that takes the write lock up
+ * front, waiting out a process already migrating, and reads the version again
+ * there, skipping a migration that process has applied. Before, the second
+ * process applied it again and its open failed: recording the version broke
+ * the version's uniqueness, or a migration that reads first got SQLITE_BUSY.
+ * `fromVersion` stays a floor: a database built from schema.sql records only
+ * v1 and the current version, and a rewound one replays what is above it.
  */
 export function runMigrations(db: SqliteDatabase, fromVersion: number): void {
   const pending = migrations.filter((m) => m.version > fromVersion);
@@ -336,9 +443,10 @@ export function runMigrations(db: SqliteDatabase, fromVersion: number): void {
   // Run each migration in a transaction
   for (const migration of pending) {
     db.transaction(() => {
+      if (Math.max(fromVersion, getCurrentVersion(db)) >= migration.version) return;
       migration.up(db);
       recordMigration(db, migration.version, migration.description);
-    })();
+    }, { immediate: true })();
   }
 }
 

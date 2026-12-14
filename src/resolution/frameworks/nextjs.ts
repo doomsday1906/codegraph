@@ -51,6 +51,7 @@ import {
   type HrefLiteral,
   type RouteTable,
 } from './expo-router';
+import { lineAt } from '../synth-utils';
 
 const ROUTE_LANGUAGES: readonly Language[] = ['typescript', 'javascript', 'tsx', 'jsx'];
 const HTTP_EXPORTS = 'GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS';
@@ -125,6 +126,12 @@ interface NextTable extends RouteTable {
 
 const tables = new WeakMap<ResolutionContext, NextTable>();
 
+/** The page a route node is, or null for a node the table leaves out (a handler, another framework's route). */
+function tablePage(node: Node): NextRouteFile | null {
+  const file = nextRouteForFile(node.filePath);
+  return file && file.kind === 'page' && file.path === node.name ? file : null;
+}
+
 export function nextRouteTable(context: ResolutionContext): NextTable {
   const all = context.getNodesByKind('route');
   const cached = tables.get(context);
@@ -133,8 +140,8 @@ export function nextRouteTable(context: ResolutionContext): NextTable {
   const dynamic: RouteTable['dynamic'] = [];
   const roots = new Set<string>();
   for (const node of all) {
-    const file = nextRouteForFile(node.filePath);
-    if (!file || file.kind !== 'page' || file.path !== node.name) continue;
+    const file = tablePage(node);
+    if (!file) continue;
     exact.set(node.name, node);
     if (node.name.includes(':')) dynamic.push({ node, segs: node.name.split('/').slice(1) });
     roots.add(file.root);
@@ -235,6 +242,13 @@ export const nextjsResolver: FrameworkResolver = {
     return NAV_CALL.test(name);
   },
 
+  navigation: {
+    tails: ['push', 'replace', 'prefetch', 'redirect', 'permanentRedirect'],
+    // One table holds every Next app's pages, and a call under any of them
+    // matches against all of it.
+    scope: (route, context) => (tablePage(route) ? nextRouteTable(context).roots : null),
+  },
+
   extract(filePath: string, content: string) {
     const file = nextRouteForFile(filePath);
     if (!file) return { nodes: [], references: [] };
@@ -243,7 +257,7 @@ export const nextjsResolver: FrameworkResolver = {
     const nodes: Node[] = [];
     const references: UnresolvedRef[] = [];
     const stripped = stripCommentsForRegex(content, 'typescript');
-    const lineOf = (index: number): number => stripped.slice(0, index).split('\n').length;
+    const lineOf = (index: number): number => lineAt(stripped, index);
 
     if (file.kind === 'handler') {
       // `export async function GET(req) {…}` / `export const POST = …` — one route per method.

@@ -1,10 +1,18 @@
-import { getNodeText, getChildByField } from '../tree-sitter-helpers';
+import { getNodeText, getChildByField, namedChildrenOf, childrenOf } from '../tree-sitter-helpers';
 import type { LanguageExtractor } from '../tree-sitter-types';
-import { classifyTsClassMember } from './typescript';
+import { classifyTsClassMember, hasStaticModifier } from './typescript';
+import { holdsJsxStandIn, renameReservedJsxNames } from './jsx-reserved-names';
 
 export const javascriptExtractor: LanguageExtractor = {
+  // A reserved word as a JSX name (`<div class="x">`, `<this.props.as />`),
+  // which this grammar refuses, is parsed under a stand-in and read as the
+  // file writes it (#3498).
+  preParse: renameReservedJsxNames,
+  readAsWritten: true,
+  standInStored: holdsJsxStandIn,
   functionTypes: ['function_declaration', 'generator_function_declaration', 'arrow_function', 'function_expression', 'generator_function'],
-  classTypes: ['class_declaration'],
+  // A named class expression too, as in TypeScript (#2499).
+  classTypes: ['class_declaration', 'class'],
   methodTypes: ['method_definition', 'field_definition'],
   // JS `field_definition` ≙ TS `public_field_definition`: plain fields are
   // properties, function-valued fields are methods (#808).
@@ -36,8 +44,7 @@ export const javascriptExtractor: LanguageExtractor = {
     // Also handles wrapper patterns like: field = throttle((e) => { ... })
     //   field_definition → call_expression → arguments → arrow_function → body
     if (node.type === 'field_definition') {
-      for (let i = 0; i < node.namedChildCount; i++) {
-        const child = node.namedChild(i);
+      for (const child of namedChildrenOf(node)) {
         if (!child) continue;
         if (child.type === 'arrow_function' || child.type === 'function_expression') {
           return getChildByField(child, bodyField);
@@ -45,8 +52,7 @@ export const javascriptExtractor: LanguageExtractor = {
         if (child.type === 'call_expression') {
           const args = getChildByField(child, 'arguments');
           if (args) {
-            for (let j = 0; j < args.namedChildCount; j++) {
-              const arg = args.namedChild(j);
+            for (const arg of namedChildrenOf(args)) {
               if (arg && (arg.type === 'arrow_function' || arg.type === 'function_expression')) {
                 return getChildByField(arg, bodyField);
               }
@@ -71,16 +77,17 @@ export const javascriptExtractor: LanguageExtractor = {
     return false;
   },
   isAsync: (node) => {
-    for (let i = 0; i < node.childCount; i++) {
-      const child = node.child(i);
+    for (const child of childrenOf(node)) {
       if (child?.type === 'async') return true;
     }
     return false;
   },
+  // A `static` method or field, as in TypeScript (#2761): without it every JS
+  // class member read as an instance one.
+  isStatic: hasStaticModifier,
   isConst: (node) => {
     if (node.type === 'lexical_declaration') {
-      for (let i = 0; i < node.childCount; i++) {
-        const child = node.child(i);
+      for (const child of childrenOf(node)) {
         if (child?.type === 'const') return true;
       }
     }

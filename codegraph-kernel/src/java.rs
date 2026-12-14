@@ -23,7 +23,11 @@ use tree_sitter::{Node, Parser};
 const MAX_VALUE_REF_NODES: usize = 20_000;
 
 fn is_method_type(kind: &str) -> bool {
-    matches!(kind, "method_declaration" | "constructor_declaration")
+    matches!(kind, "method_declaration" | "constructor_declaration" | "compact_constructor_declaration")
+}
+/// classTypes (languages/java.ts): a `record` is a class.
+fn is_class_type(kind: &str) -> bool {
+    matches!(kind, "class_declaration" | "record_declaration")
 }
 fn is_interface_type(kind: &str) -> bool {
     matches!(kind, "interface_declaration" | "annotation_type_declaration")
@@ -122,7 +126,7 @@ struct Cand {
 pub struct Walker<'t> {
     src: &'t str,
     file_path: &'t str,
-    line_starts: Vec<usize>,
+    line_starts: util::LineStarts,
     arena: Arena,
     node_id_allocator: ids::NodeIdAllocator,
     tables: Tables,
@@ -146,9 +150,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language(java) failed: {e}"))?;
-    let tree = parser
-        .parse(source, None)
-        .ok_or_else(|| "parser returned null tree".to_string())?;
+    let tree = crate::parse_budget::parse(&mut parser, source)?;
     if tree.root_node().has_error() {
         return Err("defer: parse tree contains errors — wasm recovery is canonical".to_string());
     }
@@ -209,8 +211,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     // carrying the package FQN.
     let root = tree.root_node();
     let mut pkg_pushed = false;
-    for i in 0..root.named_child_count() {
-        let Some(child) = root.named_child(i) else { continue };
+    for child in root.named_children(&mut root.walk()) {
         if child.kind() != "package_declaration" {
             continue;
         }
@@ -425,11 +426,13 @@ impl<'t> Walker<'t> {
     }
 
     fn is_static(&self, node: Node) -> bool {
-        for i in 0..node.child_count() {
-            if let Some(child) = node.child(i) {
-                if child.kind() == "modifiers" && self.text(child).contains("static") {
-                    return true;
-                }
+        // An interface constant is implicitly `public static final`.
+        if node.kind() == "constant_declaration" {
+            return true;
+        }
+        for child in node.children(&mut node.walk()) {
+            if child.kind() == "modifiers" && self.text(child).contains("static") {
+                return true;
             }
         }
         false
@@ -437,12 +440,13 @@ impl<'t> Walker<'t> {
 
     /// javaExtractor.isConst: `static final` field → constant.
     fn is_const(&self, node: Node) -> bool {
-        for i in 0..node.child_count() {
-            if let Some(child) = node.child(i) {
-                if child.kind() == "modifiers" {
-                    let text = self.text(child);
-                    return word_re("static").is_match(text) && word_re("final").is_match(text);
-                }
+        if node.kind() == "constant_declaration" {
+            return true;
+        }
+        for child in node.children(&mut node.walk()) {
+            if child.kind() == "modifiers" {
+                let text = self.text(child);
+                return word_re("static").is_match(text) && word_re("final").is_match(text);
             }
         }
         false
@@ -475,11 +479,9 @@ impl<'t> Walker<'t> {
         if let Some(name_node) = node.child_by_field_name("name") {
             return self.text(name_node).to_string();
         }
-        for i in 0..node.named_child_count() {
-            if let Some(c) = node.named_child(i) {
-                if matches!(c.kind(), "identifier" | "type_identifier" | "simple_identifier" | "constant") {
-                    return self.text(c).to_string();
-                }
+        for c in node.named_children(&mut node.walk()) {
+            if matches!(c.kind(), "identifier" | "type_identifier" | "simple_identifier" | "constant") {
+                return self.text(c).to_string();
             }
         }
         "<anonymous>".to_string()
@@ -494,7 +496,7 @@ impl<'t> Walker<'t> {
 
         self.maybe_capture_fn_refs(node);
 
-        if kind == "class_declaration" {
+        if is_class_type(kind) {
             self.extract_class(node);
             skip_children = true;
         } else if is_method_type(kind) {
@@ -506,13 +508,15 @@ impl<'t> Walker<'t> {
         } else if kind == "enum_declaration" {
             self.extract_enum(node);
             skip_children = true;
-        } else if kind == "field_declaration" && self.inside_class_like() {
-            self.extract_field(node);
-            self.scan_fn_ref_subtree(node, 0);
+        } else if (kind == "field_declaration" || kind == "constant_declaration") && self.inside_class_like() {
+            // The initializers extract_field walked under their fields took
+            // their own candidates; the scan covers the rest.
+            let walked = self.extract_field(node);
+            self.scan_fn_ref_subtree(node, 0, &walked.into_iter().collect());
             skip_children = true;
         } else if kind == "local_variable_declaration" && !self.inside_class_like() {
             self.extract_variable(node);
-            self.scan_fn_ref_subtree(node, 0);
+            self.scan_fn_ref_subtree(node, 0, &HashSet::new());
             skip_children = true;
         } else if kind == "import_declaration" {
             self.extract_import(node);
@@ -527,10 +531,8 @@ impl<'t> Walker<'t> {
         }
 
         if !skip_children {
-            for i in 0..node.named_child_count() {
-                if let Some(c) = node.named_child(i) {
-                    self.visit_node(c);
-                }
+            for c in node.named_children(&mut node.walk()) {
+                self.visit_node(c);
             }
         }
     }
@@ -560,7 +562,7 @@ impl<'t> Walker<'t> {
         // Static-member / value-read (`Type.CONST`) — self-gates on field_access.
         self.extract_static_member_ref(node);
 
-        if kind == "class_declaration" {
+        if is_class_type(kind) {
             self.extract_class(node);
             return;
         }
@@ -573,10 +575,8 @@ impl<'t> Walker<'t> {
             return;
         }
 
-        for i in 0..node.named_child_count() {
-            if let Some(c) = node.named_child(i) {
-                self.visit_for_calls_and_structure(c);
-            }
+        for c in node.named_children(&mut node.walk()) {
+            self.visit_for_calls_and_structure(c);
         }
     }
 
@@ -596,12 +596,14 @@ impl<'t> Walker<'t> {
 
         self.stack.push(Scope { row, kind: "class", name });
         let body = node.child_by_field_name("body").unwrap_or(node);
-        for i in 0..body.named_child_count() {
-            if let Some(c) = body.named_child(i) {
-                self.visit_node(c);
-            }
+        for c in body.named_children(&mut body.walk()) {
+            self.visit_node(c);
         }
-        // Lombok member synthesis (#912) — class still on the stack.
+        // synthesizeJavaMembers — class still on the stack: record
+        // components first, then Lombok (#912).
+        if node.kind() == "record_declaration" {
+            self.synthesize_record_components(node, row);
+        }
         self.synthesize_lombok_members(node, row);
         self.stack.pop();
     }
@@ -672,10 +674,8 @@ impl<'t> Walker<'t> {
         self.extract_inheritance(node, row);
         self.stack.push(Scope { row, kind: "interface", name });
         let body = node.child_by_field_name("body").unwrap_or(node);
-        for i in 0..body.named_child_count() {
-            if let Some(c) = body.named_child(i) {
-                self.visit_node(c);
-            }
+        for c in body.named_children(&mut body.walk()) {
+            self.visit_node(c);
         }
         self.stack.pop();
     }
@@ -692,8 +692,7 @@ impl<'t> Walker<'t> {
         let Some(row) = self.create_node("enum", &name, node, extra) else { return };
         self.extract_inheritance(node, row);
         self.stack.push(Scope { row, kind: "enum", name });
-        for i in 0..body.named_child_count() {
-            let Some(child) = body.named_child(i) else { continue };
+        for child in body.named_children(&mut body.walk()) {
             if child.kind() == "enum_constant" {
                 let member = self.extract_enum_members(child);
                 self.visit_enum_constant_body(child, member);
@@ -718,16 +717,17 @@ impl<'t> Walker<'t> {
         let Some((row, name)) = member else { return };
         let Some(body) = (0..node.named_child_count()).filter_map(|i| node.named_child(i)).find(|c| c.kind() == "class_body") else { return };
         self.stack.push(Scope { row, kind: "enum_member", name });
-        for i in 0..body.named_child_count() {
-            if let Some(c) = body.named_child(i) {
-                self.visit_node(c);
-            }
+        for c in body.named_children(&mut body.walk()) {
+            self.visit_node(c);
         }
         self.stack.pop();
     }
 
-    /// extractField — each declarator becomes a field/constant node.
-    fn extract_field(&mut self, node: Node<'t>) {
+    /// extractField — each declarator becomes a field/constant node. Returns
+    /// the initializers walked under their fields, for the declaration scan to
+    /// skip.
+    fn extract_field(&mut self, node: Node<'t>) -> Vec<usize> {
+        let mut walked = Vec::new();
         let docstring = preceding_docstring(node, self.src);
         let visibility = self.visibility_of(node);
         let is_static = Some(self.is_static(node));
@@ -786,6 +786,7 @@ impl<'t> Walker<'t> {
                         self.stack.push(Scope { row, kind: field_kind, name: name.clone() });
                         self.visit_function_body(value);
                         self.stack.pop();
+                        walked.push(value.id());
                     }
                 }
             }
@@ -805,14 +806,14 @@ impl<'t> Walker<'t> {
                 );
             }
         }
+        walked
     }
 
     /// extractVariable's generic fallback (top-level locals — rare in Java).
     fn extract_variable(&mut self, node: Node<'t>) {
         let kind: &'static str = if self.is_const(node) { "constant" } else { "variable" };
         let docstring = preceding_docstring(node, self.src);
-        for i in 0..node.named_child_count() {
-            let Some(child) = node.named_child(i) else { continue };
+        for child in node.named_children(&mut node.walk()) {
             let name = match child.kind() {
                 "identifier" => self.text(child).to_string(),
                 "variable_declarator" => self.extract_name(child),
@@ -944,8 +945,21 @@ impl<'t> Walker<'t> {
             .or_else(|| node.child_by_field_name("type"))
             .or_else(|| node.child_by_field_name("name"))
             .or_else(|| node.named_child(0));
-        let mut type_name = type_node.map(|t| self.text(t).to_string()).unwrap_or_else(|| "Object".to_string());
-        type_name = strip_generic_and_qualifier(&type_name);
+        let raw = type_node.map(|t| self.text(t).to_string()).unwrap_or_else(|| "Object".to_string());
+        // The supertype as written (`Api.Listener` for `new Api.Listener() {…}`),
+        // type arguments cut from the first `<` past index 0, trimmed — the
+        // `extends` ref's name. The anon class's own name keeps the last segment.
+        let mut written = raw.clone();
+        if let Some(lt) = written.find('<') {
+            if lt > 0 {
+                written.truncate(lt);
+            }
+        }
+        let mut written = written.trim().to_string();
+        if written.is_empty() {
+            written = "Object".to_string();
+        }
+        let mut type_name = strip_generic_and_qualifier(&raw);
         if type_name.is_empty() {
             type_name = "Object".to_string();
         }
@@ -960,13 +974,11 @@ impl<'t> Walker<'t> {
             Some(t) => (t.start_position().row as u32, self.col_of(t)),
             None => (node.start_position().row as u32, self.col_of(node)),
         };
-        self.push_ref(row, &type_name, edge_kind_index("extends").unwrap(), line, column);
+        self.push_ref(row, &written, edge_kind_index("extends").unwrap(), line, column);
 
         self.stack.push(Scope { row, kind: "class", name: anon_name });
-        for i in 0..body.named_child_count() {
-            if let Some(c) = body.named_child(i) {
-                self.visit_node(c);
-            }
+        for c in body.named_children(&mut body.walk()) {
+            self.visit_node(c);
         }
         self.stack.pop();
     }
@@ -1015,8 +1027,7 @@ impl<'t> Walker<'t> {
     fn extract_inheritance(&mut self, node: Node<'t>, class_row: u32) {
         let extends_kind = edge_kind_index("extends").unwrap();
         let implements_kind = edge_kind_index("implements").unwrap();
-        for i in 0..node.named_child_count() {
-            let Some(child) = node.named_child(i) else { continue };
+        for child in node.named_children(&mut node.walk()) {
             match child.kind() {
                 "superclass" | "extends_interfaces" => {
                     let type_list = (0..child.named_child_count())
@@ -1027,7 +1038,7 @@ impl<'t> Walker<'t> {
                         None => child.named_child(0).into_iter().collect(),
                     };
                     for target in targets {
-                        let name = self.text(target).to_string();
+                        let name = self.supertype_name(target);
                         self.push_ref_at(class_row, &name, extends_kind, target);
                     }
                 }
@@ -1040,7 +1051,7 @@ impl<'t> Walker<'t> {
                         None => (0..child.named_child_count()).filter_map(|j| child.named_child(j)).collect(),
                     };
                     for iface in targets {
-                        let name = self.text(iface).to_string();
+                        let name = self.supertype_name(iface);
                         self.push_ref_at(class_row, &name, implements_kind, iface);
                     }
                 }
@@ -1049,45 +1060,42 @@ impl<'t> Walker<'t> {
         }
     }
 
+    /// supertypeName — a parameterized supertype (`generic_type`) by the name
+    /// before its type arguments: `Store` for `implements Store<String>`.
+    fn supertype_name(&self, node: Node<'t>) -> String {
+        if node.kind() == "generic_type" {
+            let named = (0..node.named_child_count())
+                .filter_map(|j| node.named_child(j))
+                .find(|c| c.kind() != "type_arguments");
+            if let Some(named) = named {
+                return self.text(named).to_string();
+            }
+        }
+        self.text(node).to_string()
+    }
+
     /// extractDecoratorsFor — Java annotations live inside `modifiers`.
     fn extract_decorators_for(&mut self, decl: Node<'t>, decorated_row: u32) {
-        for i in 0..decl.named_child_count() {
-            let Some(child) = decl.named_child(i) else { continue };
+        for child in decl.named_children(&mut decl.walk()) {
             self.consider_decorator(child, decorated_row);
             if child.kind() == "modifiers" {
-                for j in 0..child.named_child_count() {
-                    if let Some(m) = child.named_child(j) {
-                        self.consider_decorator(m, decorated_row);
-                    }
+                for m in child.named_children(&mut child.walk()) {
+                    self.consider_decorator(m, decorated_row);
                 }
             }
         }
         // Preceding-sibling scan (TS-style class decorators) — Java annotations
         // are inside modifiers, so this is inert here; kept for parity of shape.
-        let Some(parent) = decl.parent() else { return };
-        let decl_start = decl.start_byte();
-        let mut decl_idx: isize = -1;
-        for i in 0..parent.named_child_count() {
-            if let Some(sib) = parent.named_child(i) {
-                if sib.start_byte() == decl_start {
-                    decl_idx = i as isize;
-                    break;
-                }
+        // Walked back from the declaration itself. Finding its place first, by counting the
+        // parent's children from the start, cost each declaration as much as it has
+        // siblings before it: a file of twenty thousand took minutes.
+        let mut sibling = decl.prev_named_sibling();
+        while let Some(sib) = sibling {
+            if !matches!(sib.kind(), "decorator" | "annotation" | "marker_annotation") {
+                break;
             }
-        }
-        if decl_idx > 0 {
-            let mut j = decl_idx - 1;
-            while j >= 0 {
-                let Some(sib) = parent.named_child(j as usize) else {
-                    j -= 1;
-                    continue;
-                };
-                if !matches!(sib.kind(), "decorator" | "annotation" | "marker_annotation") {
-                    break;
-                }
-                self.consider_decorator(sib, decorated_row);
-                j -= 1;
-            }
+            self.consider_decorator(sib, decorated_row);
+            sibling = sib.prev_named_sibling();
         }
     }
 
@@ -1096,8 +1104,7 @@ impl<'t> Walker<'t> {
             return;
         }
         let mut target: Option<Node> = None;
-        for i in 0..n.named_child_count() {
-            let Some(child) = n.named_child(i) else { continue };
+        for child in n.named_children(&mut n.walk()) {
             if child.kind() == "call_expression" {
                 target = child.child_by_field_name("function").or_else(|| child.named_child(0));
                 if target.is_some() {
@@ -1146,10 +1153,8 @@ impl<'t> Walker<'t> {
             }
             return;
         }
-        for i in 0..node.named_child_count() {
-            if let Some(c) = node.named_child(i) {
-                self.extract_type_refs_from_subtree(c, from_row);
-            }
+        for c in node.named_children(&mut node.walk()) {
+            self.extract_type_refs_from_subtree(c, from_row);
         }
     }
 
@@ -1170,10 +1175,8 @@ impl<'t> Walker<'t> {
 
         let mut values: Vec<Node> = Vec::new();
         if field.is_empty() {
-            for i in 0..node.named_child_count() {
-                if let Some(c) = node.named_child(i) {
-                    values.push(c);
-                }
+            for c in node.named_children(&mut node.walk()) {
+                values.push(c);
             }
         } else if field == "right" {
             if let Some(rhs) = node.child_by_field_name("right") {
@@ -1199,11 +1202,9 @@ impl<'t> Walker<'t> {
                 continue; // idTypes is EMPTY for Java — only method references
             }
             let mut last_ident: Option<Node> = None;
-            for i in 0..v.named_child_count() {
-                if let Some(c) = v.named_child(i) {
-                    if c.kind() == "identifier" {
-                        last_ident = Some(c);
-                    }
+            for c in v.named_children(&mut v.walk()) {
+                if c.kind() == "identifier" {
+                    last_ident = Some(c);
                 }
             }
             let Some(last) = last_ident else { continue };
@@ -1230,9 +1231,13 @@ impl<'t> Walker<'t> {
         }
     }
 
-    fn scan_fn_ref_subtree(&mut self, node: Node<'t>, depth: u32) {
+    fn scan_fn_ref_subtree(&mut self, node: Node<'t>, depth: u32, walked: &HashSet<usize>) {
         stack_guard!();
         if depth > 12 {
+            return;
+        }
+        // Subtrees the body walker has already been through.
+        if walked.contains(&node.id()) {
             return;
         }
         // (functionTypes is empty for Java; lambda_expression halts the scan)
@@ -1240,10 +1245,8 @@ impl<'t> Walker<'t> {
             return;
         }
         self.maybe_capture_fn_refs(node);
-        for i in 0..node.named_child_count() {
-            if let Some(c) = node.named_child(i) {
-                self.scan_fn_ref_subtree(c, depth + 1);
-            }
+        for c in node.named_children(&mut node.walk()) {
+            self.scan_fn_ref_subtree(c, depth + 1, walked);
         }
     }
 
@@ -1282,6 +1285,26 @@ impl<'t> Walker<'t> {
 
     // --- value references ------------------------------------------------------------
 
+    /// isForeignJavaField: `InferenceString.PARSER` reads that class's constant,
+    /// not the `PARSER` of the file reading it.
+    fn is_foreign_field(&self, n: Node<'t>, target_row: u32) -> bool {
+        let Some(access) = n.parent() else { return false };
+        if access.kind() != "field_access" {
+            return false;
+        }
+        let Some(object) = access.child_by_field_name("object") else { return false };
+        if access.child_by_field_name("field").map(|f| f.start_byte()) != Some(n.start_byte()) {
+            return false;
+        }
+        let written = self.text(object);
+        let qualifier = written.rsplit('.').next().unwrap_or("").trim();
+        if qualifier == "this" {
+            return false;
+        }
+        let qualified = &self.nodes_meta[target_row as usize].qualified_name;
+        qualified.rsplit("::").nth(1) != Some(qualifier)
+    }
+
     fn flush_value_refs(&mut self, root: Node<'t>) {
         let scopes = std::mem::take(&mut self.value_scopes);
         let mut targets = std::mem::take(&mut self.fs_values);
@@ -1311,10 +1334,8 @@ impl<'t> Walker<'t> {
                     }
                 }
             }
-            for i in 0..n.named_child_count() {
-                if let Some(c) = n.named_child(i) {
-                    dstack.push(c);
-                }
+            for c in n.named_children(&mut n.walk()) {
+                dstack.push(c);
             }
         }
         let shadowed: Vec<String> = decl_counts
@@ -1347,6 +1368,7 @@ impl<'t> Walker<'t> {
                         if target_id != self.node_ids[scope.row as usize]
                             && ref_name != scope.name
                             && !seen.contains(&target_id)
+                            && !self.is_foreign_field(n, target_row)
                         {
                             seen.insert(target_id);
                             let meta = self.arena.put(r#"{"valueRef":true}"#);
@@ -1364,10 +1386,8 @@ impl<'t> Walker<'t> {
                         }
                     }
                 }
-                for i in 0..n.named_child_count() {
-                    if let Some(c) = n.named_child(i) {
-                        stack.push(c);
-                    }
+                for c in n.named_children(&mut n.walk()) {
+                    stack.push(c);
                 }
             }
         }
@@ -1378,8 +1398,7 @@ impl<'t> Walker<'t> {
     fn lombok_annotation_names(&self, node: Node<'t>) -> HashSet<String> {
         let mut names = HashSet::new();
         let Some(modifiers) = self.modifiers_child(node) else { return names };
-        for i in 0..modifiers.named_child_count() {
-            let Some(child) = modifiers.named_child(i) else { continue };
+        for child in modifiers.named_children(&mut modifiers.walk()) {
             if matches!(child.kind(), "marker_annotation" | "annotation") {
                 if let Some(name_node) = child.child_by_field_name("name") {
                     if let Some(simple) = self.text(name_node).trim().rsplit('.').next() {
@@ -1391,6 +1410,81 @@ impl<'t> Walker<'t> {
             }
         }
         names
+    }
+
+    /// Members already declared directly in a class (exact `classQN::name`
+    /// matches), split into the method and field namespaces.
+    fn declared_member_names(&self, class_row: u32) -> (HashSet<String>, HashSet<String>) {
+        let class_qn = self.nodes_meta[class_row as usize].qualified_name.clone();
+        let mut taken_methods: HashSet<String> = HashSet::new();
+        let mut taken_fields: HashSet<String> = HashSet::new();
+        for m in &self.nodes_meta {
+            if m.qualified_name == format!("{class_qn}::{}", m.name) {
+                match m.kind {
+                    "method" | "function" => {
+                        taken_methods.insert(m.name.clone());
+                    }
+                    "field" | "variable" | "constant" | "property" => {
+                        taken_fields.insert(m.name.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (taken_methods, taken_fields)
+    }
+
+    /// synthesizeRecordComponents (languages/java.ts): per record component a
+    /// private field and a public accessor, anchored on the component's name.
+    fn synthesize_record_components(&mut self, record_node: Node<'t>, record_row: u32) {
+        let Some(params) = record_node.child_by_field_name("parameters") else { return };
+        let (mut taken_methods, mut taken_fields) = self.declared_member_names(record_row);
+        for param in params.named_children(&mut params.walk()) {
+            if param.kind() != "formal_parameter" {
+                continue;
+            }
+            let (Some(name_node), Some(type_node)) =
+                (param.child_by_field_name("name"), param.child_by_field_name("type"))
+            else {
+                continue;
+            };
+            let name = self.text(name_node).trim().to_string();
+            let type_text = self.text(type_node).trim().to_string();
+            if name.is_empty() {
+                continue;
+            }
+            if !taken_fields.contains(&name) {
+                taken_fields.insert(name.clone());
+                self.create_node(
+                    "field",
+                    &name,
+                    name_node,
+                    Extra {
+                        visibility: Some(2),
+                        is_static: Some(false),
+                        signature: Some(format!("{type_text} {name}")),
+                        ..Extra::default()
+                    },
+                );
+            }
+            if !taken_methods.contains(&name) {
+                taken_methods.insert(name.clone());
+                let return_type = self.normalize_java_type(Some(type_node));
+                self.create_node(
+                    "method",
+                    &name,
+                    name_node,
+                    Extra {
+                        visibility: Some(1),
+                        is_static: Some(false),
+                        signature: Some(format!("{type_text} {name}()")),
+                        docstring: Some("Implicit record component accessor".to_string()),
+                        return_type,
+                        ..Extra::default()
+                    },
+                );
+            }
+        }
     }
 
     fn synthesize_lombok_members(&mut self, class_node: Node<'t>, class_row: u32) {
@@ -1423,23 +1517,8 @@ impl<'t> Walker<'t> {
         }
 
         // Members the source already declares (exact `classQN::name` matches).
-        let class_qn = self.nodes_meta[class_row as usize].qualified_name.clone();
         let class_name = self.nodes_meta[class_row as usize].name.clone();
-        let mut taken_methods: HashSet<String> = HashSet::new();
-        let mut taken_fields: HashSet<String> = HashSet::new();
-        for m in &self.nodes_meta {
-            if m.qualified_name == format!("{class_qn}::{}", m.name) {
-                match m.kind {
-                    "method" | "function" => {
-                        taken_methods.insert(m.name.clone());
-                    }
-                    "field" | "variable" | "constant" | "property" => {
-                        taken_fields.insert(m.name.clone());
-                    }
-                    _ => {}
-                }
-            }
-        }
+        let (mut taken_methods, taken_fields) = self.declared_member_names(class_row);
 
         let class_name_node = class_node.child_by_field_name("name").unwrap_or(class_node);
 
@@ -1492,8 +1571,7 @@ impl<'t> Walker<'t> {
             let is_boolean_primitive = type_node.map(|t| t.kind() == "boolean_type").unwrap_or(false);
             let return_type = self.normalize_java_type(type_node);
 
-            for i in 0..fd.named_child_count() {
-                let Some(vd) = fd.named_child(i) else { continue };
+            for vd in fd.named_children(&mut fd.walk()) {
                 if vd.kind() != "variable_declarator" {
                     continue;
                 }
@@ -1587,11 +1665,9 @@ impl<'t> Walker<'t> {
 }
 
 fn find_anonymous_class_body(node: Node) -> Option<Node> {
-    for i in 0..node.named_child_count() {
-        if let Some(child) = node.named_child(i) {
-            if matches!(child.kind(), "class_body" | "declaration_list") {
-                return Some(child);
-            }
+    for child in node.named_children(&mut node.walk()) {
+        if matches!(child.kind(), "class_body" | "declaration_list") {
+            return Some(child);
         }
     }
     None

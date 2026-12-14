@@ -58,6 +58,7 @@
  *     belongs in the callback synthesizer's cross-language channel.
  */
 import type { Node } from '../../types';
+import { lineAt } from '../synth-utils';
 import {
   FrameworkResolver,
   ResolutionContext,
@@ -130,11 +131,9 @@ function parseObjcRNExports(
     (className ? defaultObjcModuleName(className) : null);
   if (!moduleName) return results;
 
-  const lineOf = (idx: number): number => {
-    let line = 1;
-    for (let i = 0; i < idx && i < source.length; i++) if (source.charCodeAt(i) === 10) line++;
-    return line;
-  };
+  // From the text's newline index: counted from its start for each macro, a
+  // module of some thousand exported methods read itself that many times.
+  const lineOf = (idx: number): number => (idx > 0 ? lineAt(source, idx) : 1);
 
   // RCT_EXPORT_METHOD(selectorFirstKw:(args)…)
   // The first keyword (everything up to the first `:` or open paren) is the
@@ -191,11 +190,9 @@ export function parseObjcRNExterns(
   const className = remap?.[2] ?? plain?.[1] ?? null;
   if (!moduleName || !className) return results;
 
-  const lineOf = (idx: number): number => {
-    let line = 1;
-    for (let i = 0; i < idx && i < source.length; i++) if (source.charCodeAt(i) === 10) line++;
-    return line;
-  };
+  // From the text's newline index: counted from its start for each macro, a
+  // module of some thousand exported methods read itself that many times.
+  const lineOf = (idx: number): number => (idx > 0 ? lineAt(source, idx) : 1);
 
   const methodRegex = /RCT_EXTERN_METHOD\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)/g;
   let m: RegExpExecArray | null;
@@ -423,7 +420,8 @@ function buildRNMaps(context: ResolutionContext): { byJsName: Map<string, Native
           if (RN_EMITTER_BUILTINS.has(ext.jsName)) continue;
           const candidates = (swiftMethodsByName.get(ext.nativeSelectorFirstKw) ?? [])
             .filter((c) => c.qualifiedName.split('::').includes(ext.className))
-            .sort((a, b) => a.filePath.localeCompare(b.filePath) || a.startLine - b.startLine);
+            // By file in code-unit order: localeCompare follows the host's locale.
+            .sort((a, b) => (a.filePath < b.filePath ? -1 : a.filePath > b.filePath ? 1 : 0) || a.startLine - b.startLine);
           const node = candidates[0];
           if (!node) continue;
           const entry: NativeMethod = { moduleName: ext.moduleName, jsName: ext.jsName, node };

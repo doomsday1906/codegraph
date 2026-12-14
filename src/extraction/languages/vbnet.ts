@@ -1,5 +1,5 @@
 import type { Node as SyntaxNode } from 'web-tree-sitter';
-import { getNodeText } from '../tree-sitter-helpers';
+import { getNodeText, childrenOf } from '../tree-sitter-helpers';
 import type { LanguageExtractor } from '../tree-sitter-types';
 
 /**
@@ -15,8 +15,7 @@ export function ensureTrailingNewline(source: string): string {
 
 /** Case-insensitive member-modifier scan (VB keywords are case-insensitive). */
 function hasModifier(node: SyntaxNode, re: RegExp): boolean {
-  for (let i = 0; i < node.childCount; i++) {
-    const child = node.child(i);
+  for (const child of childrenOf(node)) {
     if (child?.type === 'member_modifier' && re.test(child.text)) return true;
   }
   return false;
@@ -87,9 +86,12 @@ export const vbnetExtractor: LanguageExtractor = {
   // this, calls inside every Sub/Function would be skipped.
   resolveBody: (node: SyntaxNode) => node,
   getReturnType: extractVbnetReturnType,
+  // `Protected Friend` and `Private Protected` are two modifiers each, so they
+  // read as protected and private, like C#'s `protected internal` and
+  // `private protected`.
   getVisibility: (node) => {
     if (hasModifier(node, /^private$/i)) return 'private';
-    if (hasModifier(node, /^protected(\s+friend)?$/i)) return 'protected';
+    if (hasModifier(node, /^protected$/i)) return 'protected';
     if (hasModifier(node, /^friend$/i)) return 'internal';
     return 'public'; // VB members default to Public in practice
   },
@@ -116,8 +118,13 @@ export const vbnetExtractor: LanguageExtractor = {
     // findable declaration (WinForms/WPF code is built around them).
     if (node.type === 'event_declaration' || node.type === 'custom_event_declaration') {
       const nameNode = node.childForFieldName('name');
-      if (nameNode) {
-        ctx.createNode('field', getNodeText(nameNode, ctx.source), node);
+      const event = nameNode ? ctx.createNode('field', getNodeText(nameNode, ctx.source), node) : null;
+      // A Custom Event's AddHandler / RemoveHandler / RaiseEvent blocks run
+      // code, which is the event's.
+      if (event && node.type === 'custom_event_declaration') {
+        ctx.pushScope(event.id);
+        ctx.visitFunctionBody(node, event.id);
+        ctx.popScope();
       }
       return true;
     }

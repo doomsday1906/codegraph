@@ -9,8 +9,9 @@
 //! is source-order dependent) and extractModifiers (expect/actual platform
 //! modifiers → the node DECORATORS wire field, on every created node — the
 //! KMP synthesizer's input). Preserved on purpose: the FIELD_COUNT-0 dead
-//! cluster (no signatures, ZERO type-annotation refs), the bodiless-class
-//! header re-walk asymmetry, enum-entry bodies being invisible, KDoc
+//! cluster (no signatures, ZERO type-annotation refs), a bodiless class
+//! walking its whole header (a bodied one walks only the header's code —
+//! class_header_code), enum-entry arguments being invisible, KDoc
 //! (`multiline_comment`) never being a docstring AND chain-breaking,
 //! comment-gluing into import/package extents,
 //! `@Anno(args)` emitting nothing while `@Anno` emits decorates, zero
@@ -87,8 +88,31 @@ fn strip_js_ws(s: &str) -> String {
     s.chars().filter(|c| !is_js_space(*c)).collect()
 }
 
+/// A receiver chain the resolver can type (TS `KOTLIN_RECEIVER_CHAIN`):
+/// whitespace stripped, `?.` read as `.`, then `this` or an identifier
+/// followed by one to three `.identifier` segments.
+fn kotlin_receiver_chain(text: &str) -> Option<String> {
+    let chain = strip_js_ws(text).replace("?.", ".");
+    let segments: Vec<&str> = chain.split('.').collect();
+    if segments.len() < 2 || segments.len() > 4 {
+        return None;
+    }
+    let ident = |s: &str| {
+        let b = s.as_bytes();
+        !b.is_empty()
+            && (b[0].is_ascii_alphabetic() || b[0] == b'_')
+            && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+    };
+    if segments.iter().all(|s| ident(s)) {
+        Some(chain)
+    } else {
+        None
+    }
+}
+
 /// A property's CODE children: the named child right after the `=` token, a
-/// `property_delegate` (`by lazy { … }`), and an accessor the grammar nested
+/// `property_delegate` (`by lazy { … }`), an explicit backing field (`field =
+/// MutableStateFlow(S())`, Kotlin 2.x), and an accessor the grammar nested
 /// under the declaration (`val x: Int get() = compute()` — written on ONE line;
 /// an accessor on its own line parses as a SIBLING of the property and is not
 /// reachable from here). What stays unwalked is the declaration itself —
@@ -99,8 +123,7 @@ fn strip_js_ws(s: &str) -> String {
 fn property_initializers<'t>(node: Node<'t>) -> Vec<Node<'t>> {
     let mut out: Vec<Node<'t>> = Vec::new();
     let mut after_eq = false;
-    for i in 0..node.child_count() {
-        let Some(c) = node.child(i) else { continue };
+    for c in node.children(&mut node.walk()) {
         if !c.is_named() {
             if c.kind() == "=" {
                 after_eq = true;
@@ -110,7 +133,7 @@ fn property_initializers<'t>(node: Node<'t>) -> Vec<Node<'t>> {
         if after_eq {
             out.push(c);
             after_eq = false;
-        } else if matches!(c.kind(), "property_delegate" | "getter" | "setter") {
+        } else if matches!(c.kind(), "property_delegate" | "getter" | "setter" | "backing_field") {
             out.push(c);
         }
     }
@@ -131,6 +154,65 @@ fn accessor_owner<'t>(node: Node<'t>) -> Option<Node<'t>> {
         return if n.kind() == "property_declaration" { Some(n) } else { None };
     }
     None
+}
+
+/// The named child right after the first `token` child of `node`, if any.
+fn named_child_after<'t>(node: Node<'t>, token: &str) -> Option<Node<'t>> {
+    let mut seen = false;
+    for c in node.children(&mut node.walk()) {
+        if !c.is_named() {
+            if c.kind() == token {
+                seen = true;
+            }
+            continue;
+        }
+        if seen {
+            return Some(c);
+        }
+    }
+    None
+}
+
+/// The code a class, object or enum header holds, in source order (TS
+/// `kotlinClassHeaderCode`): each constructor parameter's default value
+/// (`c: Clock = SystemClock()`), the arguments of the superclass constructor
+/// it calls (`: Base(load())`), and the expression after `by` it delegates an
+/// interface to (`I by Impl()`). A class with a body walks it as its own code
+/// before the body; the types and annotations around it are left alone.
+fn class_header_code<'t>(node: Node<'t>) -> Vec<Node<'t>> {
+    let mut out: Vec<Node<'t>> = Vec::new();
+    for child in node.named_children(&mut node.walk()) {
+        match child.kind() {
+            "primary_constructor" => {
+                for param in child.named_children(&mut child.walk()) {
+                    if param.kind() != "class_parameter" {
+                        continue;
+                    }
+                    if let Some(value) = named_child_after(param, "=") {
+                        out.push(value);
+                    }
+                }
+            }
+            "delegation_specifier" => match child.named_child(0) {
+                Some(spec) if spec.kind() == "constructor_invocation" => {
+                    if let Some(args) = (0..spec.named_child_count())
+                        .filter_map(|j| spec.named_child(j))
+                        .find(|c| c.kind() == "value_arguments")
+                    {
+                        out.push(args);
+                    }
+                }
+                Some(spec) if spec.kind() == "explicit_delegation" => {
+                    if let Some(delegate) = named_child_after(spec, "by") {
+                        out.push(delegate);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    out
 }
 
 /// The sibling accessors that follow a property declaration, in source order.
@@ -189,7 +271,7 @@ struct Cand {
 pub struct Walker<'t> {
     src: &'t str,
     file_path: &'t str,
-    line_starts: Vec<usize>,
+    line_starts: util::LineStarts,
     arena: Arena,
     node_id_allocator: ids::NodeIdAllocator,
     tables: Tables,
@@ -211,9 +293,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language(kotlin) failed: {e}"))?;
-    let tree = parser
-        .parse(source, None)
-        .ok_or_else(|| "parser returned null tree".to_string())?;
+    let tree = crate::parse_budget::parse(&mut parser, source)?;
     if tree.root_node().has_error() {
         // Includes the PHANTOM errors (complete CSTs with hasError set) and
         // every fun-interface misparse — trust the flag, wasm is canonical.
@@ -272,8 +352,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     // the whole walk.
     let root = tree.root_node();
     let mut pkg_pushed = false;
-    for i in 0..root.named_child_count() {
-        let Some(child) = root.named_child(i) else { continue };
+    for child in root.named_children(&mut root.walk()) {
         if child.kind() != "package_header" {
             continue;
         }
@@ -362,8 +441,7 @@ impl<'t> Walker<'t> {
     /// (fun-interface parent body — unreachable post-defer, kept for
     /// contract), else first function_body | class_body | enum_class_body.
     fn resolve_body(&self, node: Node<'t>) -> Option<Node<'t>> {
-        for i in 0..node.named_child_count() {
-            let Some(child) = node.named_child(i) else { continue };
+        for child in node.named_children(&mut node.walk()) {
             if child.kind() == "ERROR" {
                 if let Some(first) = child.child(0) {
                     if first.kind() == "{" {
@@ -509,11 +587,9 @@ impl<'t> Walker<'t> {
             // (mirrored for shape; the grammar has zero fields).
             return self.text(name_node).to_string();
         }
-        for i in 0..node.named_child_count() {
-            if let Some(c) = node.named_child(i) {
-                if matches!(c.kind(), "identifier" | "type_identifier" | "simple_identifier" | "constant") {
-                    return self.text(c).to_string();
-                }
+        for c in node.named_children(&mut node.walk()) {
+            if matches!(c.kind(), "identifier" | "type_identifier" | "simple_identifier" | "constant") {
+                return self.text(c).to_string();
             }
         }
         "<anonymous>".to_string()
@@ -523,8 +599,7 @@ impl<'t> Walker<'t> {
     /// internal in that order; default PUBLIC. Text-includes semantics —
     /// annotation text inside modifiers can flip it (bug-for-bug).
     fn visibility_of(&self, node: Node) -> u8 {
-        for i in 0..node.child_count() {
-            let Some(child) = node.child(i) else { continue };
+        for child in node.children(&mut node.walk()) {
             if child.kind() == "modifiers" {
                 let text = self.text(child);
                 if text.contains("public") {
@@ -559,8 +634,7 @@ impl<'t> Walker<'t> {
     fn signature_of(&self, node: Node) -> Option<String> {
         let mut params: Option<Node> = None;
         let mut return_type: Option<Node> = None;
-        for i in 0..node.named_child_count() {
-            let Some(child) = node.named_child(i) else { continue };
+        for child in node.named_children(&mut node.walk()) {
             if child.kind() == "function_value_parameters" {
                 params = Some(child);
                 continue;
@@ -590,8 +664,7 @@ impl<'t> Walker<'t> {
     /// None; Unit/Nothing → None; `: T` generic params leak (preserve).
     fn return_type_of(&self, node: Node) -> Option<String> {
         let mut seen_params = false;
-        for i in 0..node.named_child_count() {
-            let Some(child) = node.named_child(i) else { continue };
+        for child in node.named_children(&mut node.walk()) {
             if child.kind() == "function_value_parameters" {
                 seen_params = true;
                 continue;
@@ -627,22 +700,21 @@ impl<'t> Walker<'t> {
         None
     }
 
-    /// getReceiverType — extension functions: the last user_type BEFORE a `.`
-    /// child; its FIRST type_identifier's text (qualified receivers take the
-    /// FIRST segment — the `com::qext` bug, preserve).
+    /// getReceiverType — extension functions: the `receiver_type` child's
+    /// user_type (a nullable or function-type receiver gives none); its FIRST
+    /// type_identifier's text (qualified receivers take the FIRST segment —
+    /// the `com::qext` bug, preserve).
     fn receiver_type_of(&self, node: Node<'t>) -> Option<String> {
-        let mut found_user_type: Option<Node> = None;
-        for i in 0..node.child_count() {
-            let Some(child) = node.child(i) else { continue };
+        for child in node.children(&mut node.walk()) {
             match child.kind() {
-                "user_type" => found_user_type = Some(child),
-                "." => {
-                    if let Some(ut) = found_user_type {
-                        let type_id = (0..ut.named_child_count())
-                            .filter_map(|j| ut.named_child(j))
-                            .find(|c| c.kind() == "type_identifier");
-                        return Some(self.text(type_id.unwrap_or(ut)).to_string());
-                    }
+                "receiver_type" => {
+                    let ut = (0..child.named_child_count())
+                        .filter_map(|j| child.named_child(j))
+                        .find(|c| c.kind() == "user_type")?;
+                    let type_id = (0..ut.named_child_count())
+                        .filter_map(|j| ut.named_child(j))
+                        .find(|c| c.kind() == "type_identifier");
+                    return Some(self.text(type_id.unwrap_or(ut)).to_string());
                 }
                 "simple_identifier" | "function_value_parameters" => break,
                 _ => {}
@@ -655,18 +727,15 @@ impl<'t> Walker<'t> {
     /// TYPE (never text), in order. Runs inside create_node for every node.
     fn extract_modifiers(&self, node: Node) -> Option<Vec<String>> {
         let mut mods: Vec<String> = Vec::new();
-        for i in 0..node.child_count() {
-            let Some(child) = node.child(i) else { continue };
+        for child in node.children(&mut node.walk()) {
             if child.kind() != "modifiers" {
                 continue;
             }
-            for j in 0..child.child_count() {
-                let Some(pm) = child.child(j) else { continue };
+            for pm in child.children(&mut child.walk()) {
                 if pm.kind() != "platform_modifier" {
                     continue;
                 }
-                for k in 0..pm.child_count() {
-                    let Some(kw) = pm.child(k) else { continue };
+                for kw in pm.children(&mut pm.walk()) {
                     if matches!(kw.kind(), "expect" | "actual") {
                         mods.push(kw.kind().to_string());
                     }
@@ -733,7 +802,10 @@ impl<'t> Walker<'t> {
         })
     }
 
-    fn try_visit_hook(&mut self, node: Node<'t>) -> bool {
+    /// The Kotlin visitNode hook: `Some` when it consumed the node, holding the
+    /// initializers it walked as such (`walkInitializer`), which the caller's
+    /// fn-ref scan of the node skips.
+    fn try_visit_hook(&mut self, node: Node<'t>) -> Option<Vec<usize>> {
         // An own-line accessor already walked by its owning property below. The
         // ownership test re-derives the property's kind rather than remembering
         // it: a destructured or local declaration mints no node, so its
@@ -741,10 +813,10 @@ impl<'t> Walker<'t> {
         if matches!(node.kind(), "getter" | "setter") {
             return accessor_owner(node)
                 .and_then(|owner| self.property_kind(owner))
-                .is_some();
+                .map(|_| Vec::new());
         }
         if node.kind() != "property_declaration" {
-            return false;
+            return None;
         }
         let var_decl = (0..node.named_child_count())
             .filter_map(|i| node.named_child(i))
@@ -764,11 +836,11 @@ impl<'t> Walker<'t> {
             for init in property_initializers(node) {
                 self.visit_function_body(init);
             }
-            return true;
+            return Some(Vec::new());
         };
         let name = self.text(name_node).to_string();
         if name.is_empty() {
-            return false;
+            return None;
         }
         let Some(kind) = self.property_kind(node) else {
             // A local — no node is minted, but the initializer is still code.
@@ -778,38 +850,44 @@ impl<'t> Walker<'t> {
             for init in property_initializers(node) {
                 self.visit_function_body(init);
             }
-            return true;
+            return Some(Vec::new());
         };
         // The `type`-field signature read is dead (zero fields) → signature
-        // undefined; NO docstring/visibility/isStatic — the modifiers merge in
-        // create_node still decorates expect/actual properties.
-        let row = self.create_node(kind, &name, node, Extra::default());
+        // undefined; NO docstring/isStatic — the modifiers merge in
+        // create_node still decorates expect/actual properties. Visibility IS
+        // read: a `private val` is file-local to the resolver (#1731).
+        let extra = Extra { visibility: Some(self.visibility_of(node)), ..Extra::default() };
+        let row = self.create_node(kind, &name, node, extra);
         // Walk the initializer ATTRIBUTED to the declared symbol (#693, the Go
         // fix, ported): without this the subtree is only fn-ref-scanned, so a
         // lambda / SAM / object initializer (`val cb = Runnable { target() }` —
         // the idiomatic Android callback field) contributed NO call edge at all.
         // The property also OWNS any accessor written on its own line, which the
         // grammar makes a following SIBLING rather than a child; those bodies
-        // used to attribute to the enclosing class.
+        // used to attribute to the enclosing class. The initializers are
+        // walked as such: the fn-ref scan skips them, or it would take each
+        // function value again for the enclosing file or class.
+        let mut walked = Vec::new();
         if let Some(row) = row {
             self.stack.push(Scope { row, kind, name: name.clone() });
             for init in property_initializers(node) {
                 self.visit_function_body(init);
+                walked.push(init.id());
             }
             for acc in following_accessors(node) {
                 self.visit_function_body(acc);
             }
             self.stack.pop();
         }
-        true
+        Some(walked)
     }
 
     // --- the dispatcher (visitNode, Kotlin-relevant branches) -----------------------
 
     fn visit_node(&mut self, node: Node<'t>) {
         stack_guard!();
-        if self.try_visit_hook(node) {
-            self.scan_fn_ref_subtree(node, 0);
+        if let Some(walked) = self.try_visit_hook(node) {
+            self.scan_fn_ref_subtree(node, 0, &walked.into_iter().collect());
             return;
         }
 
@@ -828,16 +906,14 @@ impl<'t> Walker<'t> {
         } else if kind == "class_declaration" {
             // classifyClassNode: `interface`/`enum` keyword children.
             let mut classified = "class";
-            for i in 0..node.child_count() {
-                if let Some(c) = node.child(i) {
-                    if c.kind() == "interface" {
-                        classified = "interface";
-                        break;
-                    }
-                    if c.kind() == "enum" {
-                        classified = "enum";
-                        break;
-                    }
+            for c in node.children(&mut node.walk()) {
+                if c.kind() == "interface" {
+                    classified = "interface";
+                    break;
+                }
+                if c.kind() == "enum" {
+                    classified = "enum";
+                    break;
                 }
             }
             match classified {
@@ -856,7 +932,7 @@ impl<'t> Walker<'t> {
             // Hook-declined destructuring: extractField/extractVariable both
             // find no matching children for kotlin — NOTHING minted, RHS
             // invisible; candidates-only scan.
-            self.scan_fn_ref_subtree(node, 0);
+            self.scan_fn_ref_subtree(node, 0, &HashSet::new());
             skip_children = true;
         } else if kind == "import_header" {
             self.extract_import(node);
@@ -864,16 +940,19 @@ impl<'t> Walker<'t> {
             self.extract_call(node);
         } else if kind == "infix_expression" {
             self.extract_infix_call(node);
+        } else if kind == "object_literal" {
+            // `object : Api.Listener { … }` — an anonymous class.
+            if self.extract_object_literal(node, false) {
+                skip_children = true;
+            }
         }
         // companion_object, anonymous_initializer, secondary_constructor,
-        // getter/setter siblings, file_annotation, object_literal, if/when at
-        // top level: no branch — recursed (calls attribute to the stack top).
+        // getter/setter siblings, file_annotation, if/when at top level: no
+        // branch — recursed (calls attribute to the stack top).
 
         if !skip_children {
-            for i in 0..node.named_child_count() {
-                if let Some(c) = node.named_child(i) {
-                    self.visit_node(c);
-                }
+            for c in node.named_children(&mut node.walk()) {
+                self.visit_node(c);
             }
         }
     }
@@ -899,6 +978,12 @@ impl<'t> Walker<'t> {
 
         self.extract_static_member_ref(node);
 
+        // `object : Api.Listener { … }` in a body or an initializer — an
+        // anonymous class; its header is this body's code.
+        if kind == "object_literal" && self.extract_object_literal(node, true) {
+            return;
+        }
+
         if kind == "function_declaration" {
             let name = self.extract_name(node);
             if name != "<anonymous>" {
@@ -910,16 +995,14 @@ impl<'t> Walker<'t> {
         }
         if kind == "class_declaration" {
             let mut classified = "class";
-            for i in 0..node.child_count() {
-                if let Some(c) = node.child(i) {
-                    if c.kind() == "interface" {
-                        classified = "interface";
-                        break;
-                    }
-                    if c.kind() == "enum" {
-                        classified = "enum";
-                        break;
-                    }
+            for c in node.children(&mut node.walk()) {
+                if c.kind() == "interface" {
+                    classified = "interface";
+                    break;
+                }
+                if c.kind() == "enum" {
+                    classified = "enum";
+                    break;
                 }
             }
             match classified {
@@ -933,10 +1016,8 @@ impl<'t> Walker<'t> {
         // `fun`s hit the function branch above and leak out as FUNCTIONS
         // under the enclosing fn; its properties mint nothing (quirk).
 
-        for i in 0..node.named_child_count() {
-            if let Some(c) = node.named_child(i) {
-                self.visit_for_calls_and_structure(c);
-            }
+        for c in node.named_children(&mut node.walk()) {
+            self.visit_for_calls_and_structure(c);
         }
     }
 
@@ -1042,15 +1123,19 @@ impl<'t> Walker<'t> {
         // primaryCtor refs: csharp-gated no-op.
         self.extract_decorators_for(node, row);
         self.stack.push(Scope { row, kind: "class", name });
-        // Bodied: ONLY class_body children (primary-ctor properties/defaults
-        // invisible). Bodiless: the class node itself → header children
-        // visited → ctor default-value + super-arg calls attribute to the
-        // CLASS (the asymmetry, pinned).
-        let body = resolved_body.unwrap_or(node);
-        for i in 0..body.named_child_count() {
-            if let Some(c) = body.named_child(i) {
-                self.visit_node(c);
+        // Bodied: the header's code (ctor defaults, super-ctor args, a `by`
+        // delegate — class_header_code) is walked first, then the class_body
+        // children (primary-ctor properties still mint nothing). Bodiless: the
+        // class node itself → every header child visited → the same calls
+        // attribute to the CLASS.
+        if resolved_body.is_some() {
+            for code in class_header_code(node) {
+                self.visit_node(code);
             }
+        }
+        let body = resolved_body.unwrap_or(node);
+        for c in body.named_children(&mut body.walk()) {
+            self.visit_node(c);
         }
         self.stack.pop();
     }
@@ -1066,10 +1151,8 @@ impl<'t> Walker<'t> {
         self.extract_inheritance(node, row);
         self.stack.push(Scope { row, kind: "interface", name });
         let body = self.resolve_body(node).unwrap_or(node);
-        for i in 0..body.named_child_count() {
-            if let Some(c) = body.named_child(i) {
-                self.visit_node(c);
-            }
+        for c in body.named_children(&mut body.walk()) {
+            self.visit_node(c);
         }
         self.stack.pop();
     }
@@ -1086,8 +1169,11 @@ impl<'t> Walker<'t> {
         let Some(row) = self.create_node("enum", &name, node, extra) else { return };
         self.extract_inheritance(node, row);
         self.stack.push(Scope { row, kind: "enum", name });
-        for i in 0..body.named_child_count() {
-            let Some(child) = body.named_child(i) else { continue };
+        // The header's code (a ctor default) is the enum's, as a class's is.
+        for code in class_header_code(node) {
+            self.visit_node(code);
+        }
+        for child in body.named_children(&mut body.walk()) {
             if child.kind() == "enum_entry" {
                 let member = self.extract_enum_members(child);
                 self.visit_enum_entry_body(child, member);
@@ -1103,8 +1189,7 @@ impl<'t> Walker<'t> {
         // enum_member per direct simple_identifier, positioned AT the
         // identifier. Entry value_arguments are never visited.
         let mut first: Option<(u32, String)> = None;
-        for i in 0..node.named_child_count() {
-            let Some(child) = node.named_child(i) else { continue };
+        for child in node.named_children(&mut node.walk()) {
             if matches!(child.kind(), "simple_identifier" | "identifier" | "property_identifier") {
                 let name = self.text(child).to_string();
                 let row = self.create_node("enum_member", &name, child, Extra::default());
@@ -1122,10 +1207,8 @@ impl<'t> Walker<'t> {
         let Some((row, name)) = member else { return };
         let Some(body) = (0..node.named_child_count()).filter_map(|i| node.named_child(i)).find(|c| c.kind() == "class_body") else { return };
         self.stack.push(Scope { row, kind: "enum_member", name });
-        for i in 0..body.named_child_count() {
-            if let Some(c) = body.named_child(i) {
-                self.visit_node(c);
-            }
+        for c in body.named_children(&mut body.walk()) {
+            self.visit_node(c);
         }
         self.stack.pop();
     }
@@ -1257,9 +1340,17 @@ impl<'t> Walker<'t> {
                     } else {
                         method_name.to_string()
                     };
+                } else if let Some(chain) = receiver
+                    .filter(|r| r.kind() == "navigation_expression")
+                    .and_then(|r| kotlin_receiver_chain(self.text(r)))
+                {
+                    // Receiver chain `a.b` / `this.a` / `a?.b`: kept for the
+                    // resolver to type through the properties' declared types.
+                    callee_name = format!("{chain}.{method_name}");
                 } else {
-                    // this_expression / super_expression / 2-hop nav /
-                    // postfix `!!` / parenthesized → bare method name.
+                    // this_expression / super_expression / a longer or
+                    // non-identifier chain / postfix `!!` / parenthesized →
+                    // bare method name.
                     callee_name = method_name.to_string();
                 }
             }
@@ -1321,14 +1412,14 @@ impl<'t> Walker<'t> {
     }
 
     /// extractInheritance — delegation_specifier: user_type ?? its
-    /// constructor_invocation's user_type → FIRST type_identifier → ONE
-    /// `extends` ref at the typeId (interfaces ride extends too; qualified
-    /// supertypes take the FIRST segment — `com`; `by`-delegation emits
-    /// NOTHING).
+    /// constructor_invocation's user_type ?? its explicit_delegation's
+    /// user_type (`I by impl`) → ONE `extends` ref named by the user_type's
+    /// type_identifiers joined with `.` (`Outer.Inner`, type arguments left
+    /// out), at the first one (interfaces ride extends too; a function-type
+    /// delegation names no class and emits nothing).
     fn extract_inheritance(&mut self, node: Node<'t>, class_row: u32) {
         let extends_kind = edge_kind_index("extends").unwrap();
-        for i in 0..node.named_child_count() {
-            let Some(child) = node.named_child(i) else { continue };
+        for child in node.named_children(&mut node.walk()) {
             if child.kind() != "delegation_specifier" {
                 continue;
             }
@@ -1338,29 +1429,129 @@ impl<'t> Walker<'t> {
             let ctor_inv = (0..child.named_child_count())
                 .filter_map(|j| child.named_child(j))
                 .find(|c| c.kind() == "constructor_invocation");
-            let target = user_type.or(ctor_inv);
+            let delegated = (0..child.named_child_count())
+                .filter_map(|j| child.named_child(j))
+                .find(|c| c.kind() == "explicit_delegation")
+                .and_then(|d| {
+                    (0..d.named_child_count())
+                        .filter_map(|j| d.named_child(j))
+                        .find(|c| c.kind() == "user_type")
+                });
+            let target = user_type.or(ctor_inv).or(delegated);
             let Some(target) = target else { continue };
-            let type_id: Node = if target.kind() == "user_type" {
+            let type_node: Option<Node> = if target.kind() == "user_type" {
+                Some(target)
+            } else {
                 (0..target.named_child_count())
                     .filter_map(|j| target.named_child(j))
-                    .find(|c| c.kind() == "type_identifier")
-                    .unwrap_or(target)
-            } else {
-                // constructor_invocation → its user_type → first type_identifier
-                let ut = (0..target.named_child_count())
-                    .filter_map(|j| target.named_child(j))
-                    .find(|c| c.kind() == "user_type");
-                match ut {
-                    Some(ut) => (0..ut.named_child_count())
-                        .filter_map(|j| ut.named_child(j))
-                        .find(|c| c.kind() == "type_identifier")
-                        .unwrap_or(ut),
-                    None => target,
-                }
+                    .find(|c| c.kind() == "user_type")
             };
-            let name = self.text(type_id).to_string();
+            let ids: Vec<Node> = match type_node {
+                Some(t) => (0..t.named_child_count())
+                    .filter_map(|j| t.named_child(j))
+                    .filter(|c| c.kind() == "type_identifier")
+                    .collect(),
+                None => Vec::new(),
+            };
+            let type_id: Node = ids.first().copied().or(type_node).unwrap_or(target);
+            let name = if ids.is_empty() {
+                self.text(type_id).to_string()
+            } else {
+                ids.iter().map(|c| self.text(*c)).collect::<Vec<_>>().join(".")
+            };
             self.push_ref_at(class_row, &name, extends_kind, type_id);
         }
+    }
+
+    /// extractKotlinObjectLiteral — `object : Api.Listener { … }`: an anonymous
+    /// class. Headers (each delegation_specifier) walked first by the CURRENT
+    /// walker in the enclosing scope; an `instantiates` ref from the stack top
+    /// to the first supertype's last segment; a class `<Short$anon@line>`;
+    /// `extends` refs (dotted path) from it, at each path's first
+    /// type_identifier; its class_body children through visit_node. False
+    /// (nothing done) without a class_body.
+    fn extract_object_literal(&mut self, node: Node<'t>, body_walker: bool) -> bool {
+        stack_guard!();
+        let Some(body) = (0..node.named_child_count())
+            .filter_map(|i| node.named_child(i))
+            .find(|c| c.kind() == "class_body")
+        else {
+            return false;
+        };
+        let specs: Vec<Node<'t>> = (0..node.named_child_count())
+            .filter_map(|i| node.named_child(i))
+            .filter(|c| c.kind() == "delegation_specifier")
+            .collect();
+        // (name, first type_identifier, built by a constructor_invocation)
+        let mut supertypes: Vec<(String, Node<'t>, bool)> = Vec::new();
+        for spec in &specs {
+            let holder = (0..spec.named_child_count())
+                .filter_map(|j| spec.named_child(j))
+                .find(|c| c.kind() == "constructor_invocation" || c.kind() == "explicit_delegation");
+            let from = holder.unwrap_or(*spec);
+            let user_type = (0..from.named_child_count())
+                .filter_map(|j| from.named_child(j))
+                .find(|c| c.kind() == "user_type");
+            let ids: Vec<Node<'t>> = match user_type {
+                Some(t) => (0..t.named_child_count())
+                    .filter_map(|j| t.named_child(j))
+                    .filter(|c| c.kind() == "type_identifier")
+                    .collect(),
+                None => Vec::new(),
+            };
+            if let Some(first) = ids.first() {
+                let name = ids.iter().map(|c| self.text(*c)).collect::<Vec<_>>().join(".");
+                let built = holder.map(|h| h.kind() == "constructor_invocation").unwrap_or(false);
+                supertypes.push((name, *first, built));
+            }
+        }
+        for spec in &specs {
+            if body_walker {
+                self.visit_for_calls_and_structure(*spec);
+            } else {
+                self.visit_node(*spec);
+            }
+        }
+        // The class it builds, else its first supertype: the object's name and,
+        // as written, what the code around instantiates.
+        let primary = supertypes.iter().find(|s| s.2).or(supertypes.first());
+        let short_name = match primary {
+            Some((name, _, _)) => match name.rfind('.') {
+                Some(dot) => name[dot + 1..].to_string(),
+                None => name.clone(),
+            },
+            None => "Object".to_string(),
+        };
+        if let Some((written, at, _)) = primary {
+            if !self.stack.is_empty() {
+                let owner = self.top_row();
+                let at = *at;
+                let written = written.clone();
+                self.push_ref_at(owner, &written, edge_kind_index("instantiates").unwrap(), at);
+            }
+        }
+        let anon_name = format!("<{short_name}$anon@{}>", node.start_position().row + 1);
+        let Some(row) = self.create_node("class", &anon_name, node, Extra::default()) else {
+            for c in body.named_children(&mut body.walk()) {
+                if body_walker {
+                    self.visit_for_calls_and_structure(c);
+                } else {
+                    self.visit_node(c);
+                }
+            }
+            return true;
+        };
+        let extends_kind = edge_kind_index("extends").unwrap();
+        for (name, at, _) in &supertypes {
+            let at = *at;
+            self.push_ref_at(row, name, extends_kind, at);
+        }
+        self.stack.push(Scope { row, kind: "class", name: anon_name });
+        for c in body.named_children(&mut body.walk()) {
+            self.visit_node(c);
+        }
+        self.stack.pop();
+        true
     }
 
     /// extractDecoratorsFor — kotlin annotations inside `modifiers`:
@@ -1368,41 +1559,24 @@ impl<'t> Walker<'t> {
     /// (constructor_invocation) → NOTHING. Runs for functions/methods/classes
     /// only (hook properties never call it).
     fn extract_decorators_for(&mut self, decl: Node<'t>, decorated_row: u32) {
-        for i in 0..decl.named_child_count() {
-            let Some(child) = decl.named_child(i) else { continue };
+        for child in decl.named_children(&mut decl.walk()) {
             self.consider_decorator(child, decorated_row);
             if child.kind() == "modifiers" {
-                for j in 0..child.named_child_count() {
-                    if let Some(m) = child.named_child(j) {
-                        self.consider_decorator(m, decorated_row);
-                    }
+                for m in child.named_children(&mut child.walk()) {
+                    self.consider_decorator(m, decorated_row);
                 }
             }
         }
-        let Some(parent) = decl.parent() else { return };
-        let decl_start = decl.start_byte();
-        let mut decl_idx: isize = -1;
-        for i in 0..parent.named_child_count() {
-            if let Some(sib) = parent.named_child(i) {
-                if sib.start_byte() == decl_start {
-                    decl_idx = i as isize;
-                    break;
-                }
+        // Walked back from the declaration itself. Finding its place first, by counting the
+        // parent's children from the start, cost each declaration as much as it has
+        // siblings before it: a file of twenty thousand took minutes.
+        let mut sibling = decl.prev_named_sibling();
+        while let Some(sib) = sibling {
+            if !matches!(sib.kind(), "decorator" | "annotation" | "marker_annotation") {
+                break;
             }
-        }
-        if decl_idx > 0 {
-            let mut j = decl_idx - 1;
-            while j >= 0 {
-                let Some(sib) = parent.named_child(j as usize) else {
-                    j -= 1;
-                    continue;
-                };
-                if !matches!(sib.kind(), "decorator" | "annotation" | "marker_annotation") {
-                    break;
-                }
-                self.consider_decorator(sib, decorated_row);
-                j -= 1;
-            }
+            self.consider_decorator(sib, decorated_row);
+            sibling = sib.prev_named_sibling();
         }
     }
 
@@ -1411,8 +1585,7 @@ impl<'t> Walker<'t> {
             return;
         }
         let mut target: Option<Node> = None;
-        for i in 0..n.named_child_count() {
-            let Some(child) = n.named_child(i) else { continue };
+        for child in n.named_children(&mut n.walk()) {
             if child.kind() == "call_expression" {
                 target = child.child_by_field_name("function").or_else(|| child.named_child(0));
                 if target.is_some() {
@@ -1456,10 +1629,8 @@ impl<'t> Walker<'t> {
         let mut values: Vec<Node> = Vec::new();
         match mode {
             Mode::Args => {
-                for i in 0..node.named_child_count() {
-                    if let Some(c) = node.named_child(i) {
-                        values.push(c);
-                    }
+                for c in node.named_children(&mut node.walk()) {
+                    values.push(c);
                 }
             }
             Mode::Rhs => {
@@ -1503,10 +1674,8 @@ impl<'t> Walker<'t> {
             // value_argument layer with NO field resolution (zero fields) —
             // the label-forward skip is DEAD for kotlin; fan out namedChildren.
             "value_argument" => {
-                for i in 0..v.named_child_count() {
-                    if let Some(c) = v.named_child(i) {
-                        self.normalize_fn_ref_value(c, from, depth + 1);
-                    }
+                for c in v.named_children(&mut v.walk()) {
+                    self.normalize_fn_ref_value(c, from, depth + 1);
                 }
             }
             // `::topLevel` / `OtherClass::handle` — receiver = LAST
@@ -1516,8 +1685,7 @@ impl<'t> Walker<'t> {
             "callable_reference" => {
                 let mut receiver: Option<Node> = None;
                 let mut member: Option<Node> = None;
-                for i in 0..v.named_child_count() {
-                    let Some(child) = v.named_child(i) else { continue };
+                for child in v.named_children(&mut v.walk()) {
                     if child.kind() == "type_identifier" {
                         receiver = Some(child);
                     }
@@ -1543,8 +1711,7 @@ impl<'t> Walker<'t> {
                 if !self.text(v).starts_with("this::") {
                     return;
                 }
-                for i in 0..v.named_child_count() {
-                    let Some(child) = v.named_child(i) else { continue };
+                for child in v.named_children(&mut v.walk()) {
                     if child.kind() == "navigation_suffix" && self.text(child).starts_with("::") {
                         if child.named_child_count() > 0 {
                             if let Some(id) = child.named_child(child.named_child_count() - 1) {
@@ -1574,9 +1741,13 @@ impl<'t> Walker<'t> {
         });
     }
 
-    fn scan_fn_ref_subtree(&mut self, node: Node<'t>, depth: u32) {
+    fn scan_fn_ref_subtree(&mut self, node: Node<'t>, depth: u32, walked: &HashSet<usize>) {
         stack_guard!();
         if depth > 12 {
+            return;
+        }
+        // Subtrees the body walker has already been through.
+        if walked.contains(&node.id()) {
             return;
         }
         // Halts at functionTypes (function_declaration) + the fixed list —
@@ -1592,10 +1763,8 @@ impl<'t> Walker<'t> {
             return;
         }
         self.maybe_capture_fn_refs(node);
-        for i in 0..node.named_child_count() {
-            if let Some(c) = node.named_child(i) {
-                self.scan_fn_ref_subtree(c, depth + 1);
-            }
+        for c in node.named_children(&mut node.walk()) {
+            self.scan_fn_ref_subtree(c, depth + 1, walked);
         }
     }
 
@@ -1667,8 +1836,7 @@ impl<'t> Walker<'t> {
                             *decl_counts.entry(nm).or_insert(0) += 1;
                         }
                     } else {
-                        for i in 0..left.named_child_count() {
-                            let Some(c) = left.named_child(i) else { continue };
+                        for c in left.named_children(&mut left.walk()) {
                             if matches!(c.kind(), "identifier" | "simple_identifier") {
                                 let nm = self.text(c);
                                 if targets.contains_key(nm) {
@@ -1697,10 +1865,8 @@ impl<'t> Walker<'t> {
                 // (the Swift name-field half of the shared case is a null
                 // path for kotlin — variable_declaration always present)
             }
-            for i in 0..n.named_child_count() {
-                if let Some(c) = n.named_child(i) {
-                    dstack.push(c);
-                }
+            for c in n.named_children(&mut n.walk()) {
+                dstack.push(c);
             }
         }
         let shadowed: Vec<String> = decl_counts
@@ -1752,10 +1918,8 @@ impl<'t> Walker<'t> {
                         }
                     }
                 }
-                for i in 0..n.named_child_count() {
-                    if let Some(c) = n.named_child(i) {
-                        stack.push(c);
-                    }
+                for c in n.named_children(&mut n.walk()) {
+                    stack.push(c);
                 }
             }
         }

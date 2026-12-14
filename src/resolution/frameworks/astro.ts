@@ -8,6 +8,8 @@
 import { Node } from '../../types';
 import { FrameworkResolver, UnresolvedRef, ResolvedRef, ResolutionContext } from '../types';
 import { pageComponentRef, resolvePageComponent } from './page-component';
+import { inReferencingFolder } from './component-folder';
+import { lineAt } from '../synth-utils';
 
 /**
  * Astro virtual module prefixes — framework-provided, not user code
@@ -147,7 +149,7 @@ export const astroResolver: FrameworkResolver = {
           // APIRoute = …`, `export async function POST(…)`.
           for (const m of content.matchAll(ENDPOINT_EXPORT)) {
             const verb = m[1] ?? m[2]!;
-            const line = content.slice(0, m.index).split('\n').length;
+            const line = lineAt(content, m.index);
             references.push({ fromNodeId: route.id, referenceName: verb, referenceKind: 'references', line, column: 0, filePath, language, candidates: [verb] });
           }
         }
@@ -182,9 +184,8 @@ function resolveComponent(
 
   if (components.length === 0) return null;
 
-  // Prefer same directory
-  const fromDir = fromFile.substring(0, fromFile.lastIndexOf('/'));
-  const sameDir = components.filter((n) => n.filePath.startsWith(fromDir));
+  // Prefer the referencing file's folder, or one below it
+  const sameDir = inReferencingFolder(fromFile, components, (n) => n.filePath);
   if (sameDir.length > 0) return sameDir[0]!.id;
 
   // No positional signal: only an UNAMBIGUOUS name may resolve — picking

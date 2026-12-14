@@ -2,8 +2,11 @@ import { Node, Edge, ExtractionResult, ExtractionError, UnresolvedReference, Lan
 import { generateNodeId } from './tree-sitter-helpers';
 import { TreeSitterExtractor } from './tree-sitter';
 import { isLanguageSupported } from './grammars';
-import { foldScriptResult, sfcFileNode } from './sfc-script';
+import { foldScriptResult, sfcFileNode, sfcScriptLanguage, SFC_SCRIPT_ELEMENT, sfcBlockLineRanges } from './sfc-script';
 import { vueOptionsMembers } from './vue-options-api';
+import { vueTemplateCalls } from './vue-template-calls';
+import { lineAt } from '../resolution/synth-utils';
+import { pushAll } from '../utils';
 
 /**
  * Vue built-in components — skipped so a `<Transition>` / `<KeepAlive>` in the
@@ -74,6 +77,11 @@ export class VueExtractor {
       // markup (incl. through a barrel import) is invisible to callers /
       // impact (#629 follow-up).
       this.extractTemplateComponents(componentNode.id);
+
+      // Calls the template makes — `{{ useBar(link) }}`, `:to="localePath(x)"`,
+      // `@click="save(item)"` — are the component's, like the calls its
+      // `<script setup>` makes (#2340).
+      this.extractTemplateCalls(componentNode.id);
     } catch (error) {
       this.errors.push({
         message: `Vue extraction error: ${error instanceof Error ? error.message : String(error)}`,
@@ -133,13 +141,13 @@ export class VueExtractor {
     if (members.length === 0) return;
     const component = this.nodes.find((n) => n.id === componentNodeId);
     const owner = component?.name ?? 'component';
-    const lineAt = (offset: number) => block.content.slice(0, offset).split('\n').length;
+    const lineOf = (offset: number) => lineAt(block.content, offset);
     const colAt = (offset: number) => offset - block.content.lastIndexOf('\n', offset - 1) - 1;
     const now = Date.now();
     const created: Node[] = [];
     for (const m of members) {
-      const startLine = lineAt(m.start);
-      const endLine = lineAt(m.end);
+      const startLine = lineOf(m.start);
+      const endLine = lineOf(m.end);
       created.push({
         id: generateNodeId(this.filePath, 'method', `${owner}.${m.name}`, startLine + block.startLine),
         kind: 'method',
@@ -155,13 +163,17 @@ export class VueExtractor {
       });
     }
     // Innermost member for a line: `computed: { x: { get() {…} } }` is one member.
-    const memberAt = (line: number): Node | undefined => {
-      let best: Node | undefined;
-      for (const n of created) {
-        if (n.startLine <= line && n.endLine >= line && (!best || n.startLine >= best.startLine)) best = n;
-      }
-      return best;
-    };
+    // Written line by line once: by start, and of those that start together
+    // in their order, so the member a pass over all of them would end on is
+    // the one left on each line. Found by such a pass for each reference, a
+    // component of some thousand methods went through them all every time.
+    const byLine: Array<Node | undefined> = [];
+    const order = created.map((_, i) => i).sort((a, b) => created[a]!.startLine - created[b]!.startLine || a - b);
+    for (const i of order) {
+      const n = created[i]!;
+      for (let line = Math.max(0, n.startLine); line <= n.endLine; line++) byLine[line] = n;
+    }
+    const memberAt = (line: number): Node | undefined => (line >= 0 ? byLine[line] : undefined);
     // What the TS extractor attributed to the file (or to nothing narrower).
     const fileNode = result.nodes.find((n) => n.kind === 'file');
     const narrower = new Set(result.nodes.filter((n) => n.kind !== 'file').map((n) => n.id));
@@ -176,7 +188,7 @@ export class VueExtractor {
       const member = memberAt(edge.line);
       if (member) edge.source = member.id;
     }
-    result.nodes.push(...created);
+    pushAll(result.nodes, created);
   }
 
   /**
@@ -186,24 +198,27 @@ export class VueExtractor {
     content: string;
     startLine: number;
     isSetup: boolean;
-    isTypeScript: boolean;
+    language: Language;
   }> {
     const blocks: Array<{
       content: string;
       startLine: number;
       isSetup: boolean;
-      isTypeScript: boolean;
+      language: Language;
     }> = [];
 
-    const scriptRegex = /<script(\s[^>]*)?>(?<content>[\s\S]*?)<\/script>/g;
+    // A self-closing `<script src="./legacy.js" />` has no body; match it on
+    // its own so it cannot run on to the next block's `</script>`.
+    const scriptRegex = new RegExp(SFC_SCRIPT_ELEMENT);
     let match;
 
     while ((match = scriptRegex.exec(this.source)) !== null) {
+      if (match.groups?.content === undefined) continue;
       const attrs = match[1] || '';
-      const content = match.groups?.content || match[2] || '';
+      const content = match.groups.content;
 
-      // Detect TypeScript from lang attribute
-      const isTypeScript = /lang\s*=\s*["'](ts|typescript)["']/.test(attrs);
+      // TypeScript, TSX or JavaScript, from the lang attribute
+      const language = sfcScriptLanguage(attrs, 'vue');
 
       // Detect <script setup>
       const isSetup = /\bsetup\b/.test(attrs);
@@ -223,7 +238,7 @@ export class VueExtractor {
         content,
         startLine: contentStartLine,
         isSetup,
-        isTypeScript,
+        language,
       });
     }
 
@@ -234,10 +249,10 @@ export class VueExtractor {
    * Process a script block by delegating to TreeSitterExtractor
    */
   private processScriptBlock(
-    block: { content: string; startLine: number; isSetup: boolean; isTypeScript: boolean },
+    block: { content: string; startLine: number; isSetup: boolean; language: Language },
     componentNodeId: string
   ): void {
-    const scriptLanguage: Language = block.isTypeScript ? 'typescript' : 'javascript';
+    const scriptLanguage = block.language;
 
     // Check if the script language parser is available
     if (!isLanguageSupported(scriptLanguage)) {
@@ -282,15 +297,9 @@ export class VueExtractor {
     // Ranges covered by <script> / <style> blocks — skip them so script
     // identifiers and CSS selectors aren't mistaken for template tags. This
     // also correctly handles nested <template> tags (v-if / slots), which a
-    // single non-greedy <template>…</template> match would mis-bound.
-    const coveredRanges: Array<[number, number]> = [];
-    const blockRegex = /<(script|style)(\s[^>]*)?>[\s\S]*?<\/\1>/g;
-    let blockMatch;
-    while ((blockMatch = blockRegex.exec(this.source)) !== null) {
-      const startLine = (this.source.substring(0, blockMatch.index).match(/\n/g) || []).length;
-      const endLine = startLine + (blockMatch[0].match(/\n/g) || []).length;
-      coveredRanges.push([startLine, endLine]);
-    }
+    // single non-greedy <template>…</template> match would mis-bound. A
+    // self-closing `<script ... />` covers nothing.
+    const coveredRanges = sfcBlockLineRanges(this.source);
 
     const lines = this.source.split('\n');
     // Opening / self-closing tags (closing `</Foo>` starts with `</`, so the
@@ -324,6 +333,52 @@ export class VueExtractor {
           language: 'vue',
         });
       }
+    }
+  }
+
+  /**
+   * Calls written in the `<template>` (see ./vue-template-calls), each made by
+   * the component at the line it is written on — the same `calls` reference a
+   * call in `<script setup>` makes, so a composable or helper used only in
+   * markup has its callers.
+   *
+   * A template calls an Options API component's own methods by their bare
+   * name (`{{ price(item) }}`, `@click="save(form)"`), where script code
+   * writes `this.save()`. Resolution only binds a bare call to a component
+   * method when it reads `this.` at the call site, so these are linked here,
+   * where the method is known to be this component's.
+   */
+  private extractTemplateCalls(componentNodeId: string): void {
+    const calls = vueTemplateCalls(this.source);
+    if (calls.length === 0) return;
+    const component = this.nodes.find((n) => n.id === componentNodeId);
+    const ownMethods = new Map<string, string>();
+    for (const n of this.nodes) {
+      if (n.kind === 'method' && n.qualifiedName === `${component?.name}::${n.name}`) ownMethods.set(n.name, n.id);
+    }
+    const lineStarts = [0];
+    for (let i = 0; i < this.source.length; i++) {
+      if (this.source.charCodeAt(i) === 10) lineStarts.push(i + 1);
+    }
+    let line = 0;
+    for (const call of calls) {
+      // Calls come in source order, so the line only moves forward.
+      while (line + 1 < lineStarts.length && lineStarts[line + 1]! <= call.offset) line++;
+      const column = call.offset - lineStarts[line]!;
+      const ownMethod = call.name.includes('.') ? undefined : ownMethods.get(call.name);
+      if (ownMethod) {
+        this.edges.push({ source: componentNodeId, target: ownMethod, kind: 'calls', line: line + 1, column });
+        continue;
+      }
+      this.unresolvedReferences.push({
+        fromNodeId: componentNodeId,
+        referenceName: call.name,
+        referenceKind: 'calls',
+        line: line + 1, // 1-indexed
+        column,
+        filePath: this.filePath,
+        language: 'vue',
+      });
     }
   }
 }

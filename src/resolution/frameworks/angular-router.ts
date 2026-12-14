@@ -46,6 +46,7 @@ import type { Node } from '../../types';
 import type { FrameworkExtractionResult, FrameworkResolver, ResolutionContext, ResolvedRef, UnresolvedRef } from '../types';
 import { resolveImportPath } from '../import-resolver';
 import { stripCommentsForRegex } from '../strip-comments';
+import { escapeRegExp } from '../../utils';
 import { matchBracket, readFields, skipString, topLevelObjects } from './object-literal';
 import { dependsOn } from './package-deps';
 import {
@@ -63,6 +64,8 @@ import {
   type RouteTable,
 } from './expo-router';
 import { destinationsForHref } from './nextjs';
+import { lineAt } from '../synth-utils';
+import { nodesAroundLine, nodesNamed } from '../nodes-around';
 
 // =============================================================================
 // Reading a routes array
@@ -257,7 +260,7 @@ export function parseAngularRoutes(content: string): { routes: AngularRoute[]; m
   const redirects: AngularRedirect[] = [];
   if (!ROUTER_IMPORT.test(content)) return { routes, mounts, redirects };
   const safe = stripCommentsForRegex(content, 'typescript');
-  const lineOf = (at: number) => safe.slice(0, at).split('\n').length;
+  const lineOf = (at: number) => lineAt(safe, at);
   const seenPaths = new Set<string>();
   const walked = new Set<number>();
 
@@ -399,7 +402,7 @@ function lazyComponent(spec: string, member: string | null, fromFile: string, co
     }
   }
   if (!name) return null;
-  return context.getNodesInFile(file).find((n) => n.kind === 'class' && n.name === name) ?? null;
+  return nodesNamed(context, file, name).find((n) => n.kind === 'class' && n.name === name) ?? null;
 }
 
 /** A path's segments with each `{expr}` read from the constant it names, as seen from `file` — where the route (or the mount) is written. */
@@ -422,7 +425,7 @@ function routeComponent(encoded: string, fromFile: string, context: ResolutionCo
   const lazy = LAZY_COMPONENT_REF.exec(encoded);
   if (lazy) return lazyComponent(lazy[1]!, lazy[2] === 'default' ? null : lazy[2]!, fromFile, context);
   const file = declaringFile(encoded, fromFile, context);
-  return file ? (context.getNodesInFile(file).find((n) => n.kind === 'class' && n.name === encoded) ?? null) : null;
+  return file ? (nodesNamed(context, file, encoded).find((n) => n.kind === 'class' && n.name === encoded) ?? null) : null;
 }
 
 // =============================================================================
@@ -516,22 +519,22 @@ export function constantText(expr: string, fromFile: string, context: Resolution
       }
       return null;
     };
-    const decl = new RegExp(String.raw`\b(?:const|let)\s+${root}\s*(?::[^=]+)?=\s*\{`).exec(safe);
-    const enumDecl = decl ? null : new RegExp(String.raw`\benum\s+${root}\s*\{`).exec(safe);
-    const classDecl = decl || enumDecl ? null : new RegExp(String.raw`\bclass\s+${root}\b[^{]*\{`).exec(safe);
+    const decl = new RegExp(String.raw`\b(?:const|let)\s+${escapeRegExp(root)}\s*(?::[^=]+)?=\s*\{`).exec(safe);
+    const enumDecl = decl ? null : new RegExp(String.raw`\benum\s+${escapeRegExp(root)}\s*\{`).exec(safe);
+    const classDecl = decl || enumDecl ? null : new RegExp(String.raw`\bclass\s+${escapeRegExp(root)}\b[^{]*\{`).exec(safe);
     if (decl) value = readChain(decl.index + decl[0].length - 1, chain);
     else if (enumDecl && chain.length === 1) {
       // `enum Paths { Board = 'board' }`
       const open = enumDecl.index + enumDecl[0].length - 1;
       const body = safe.slice(open, Math.max(open, matchBracket(safe, open)));
-      value = new RegExp(String.raw`\b${chain[0]}\s*=\s*(['"\`][^'"\`]*['"\`])`).exec(body)?.[1] ?? null;
+      value = new RegExp(String.raw`\b${escapeRegExp(chain[0]!)}\s*=\s*(['"\`][^'"\`]*['"\`])`).exec(body)?.[1] ?? null;
     } else if (classDecl) {
       // `class ProjectConst { static readonly IssueId = 'issueId' }`, and
       // `class RouterUtil { static Configuration = { Visualizer: 'visualizer' } }`.
       const open = classDecl.index + classDecl[0].length - 1;
       const close = matchBracket(safe, open);
       const body = close > open ? safe.slice(open, close) : '';
-      const field = new RegExp(String.raw`\bstatic\s+(?:readonly\s+)?${chain[0]}\s*(?::[^=;]+)?=\s*`).exec(body);
+      const field = new RegExp(String.raw`\bstatic\s+(?:readonly\s+)?${escapeRegExp(chain[0]!)}\s*(?::[^=;]+)?=\s*`).exec(body);
       if (field) {
         const at = open + field.index + field[0].length;
         if (safe[at] === '{') value = chain.length > 1 ? readChain(at, chain.slice(1)) : null;
@@ -550,12 +553,12 @@ export function constantText(expr: string, fromFile: string, context: Resolution
 function declarationSource(root: string, file: string, context: ResolutionContext, hops: number): string | null {
   const content = context.readFile(file);
   if (!content) return null;
-  if (new RegExp(String.raw`\b(?:const|let|class|enum)\s+${root}\b`).test(content)) return content;
+  if (new RegExp(String.raw`\b(?:const|let|class|enum)\s+${escapeRegExp(root)}\b`).test(content)) return content;
   if (hops >= 3) return null;
   const reexports = /\bexport\s+(\*|\{[^}]*\})\s*from\s+(['"])([^'"]+)\2/g;
   let m: RegExpExecArray | null;
   while ((m = reexports.exec(content)) !== null) {
-    if (m[1] !== '*' && !new RegExp(String.raw`\b${root}\b`).test(m[1]!)) continue;
+    if (m[1] !== '*' && !new RegExp(String.raw`\b${escapeRegExp(root)}\b`).test(m[1]!)) continue;
     const target = resolveImportPath(m[3]!, file, 'typescript', context);
     const found = target ? declarationSource(root, target, context, hops + 1) : null;
     if (found) return found;
@@ -577,7 +580,7 @@ function localAlias(expr: string, fromFile: string, context: ResolutionContext):
       if ((local ?? prop) === root && prop) return [`${m[2]!.replace(/\s+/g, '')}.${prop}`, ...rest].join('.');
     }
   }
-  const simple = new RegExp(String.raw`\b(?:const|let)\s+${root}\s*=\s*([A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)+)\s*;`).exec(content);
+  const simple = new RegExp(String.raw`\b(?:const|let)\s+${escapeRegExp(root)}\s*=\s*([A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)+)\s*;`).exec(content);
   return simple ? [simple[1]!.replace(/\s+/g, ''), ...rest].join('.') : null;
 }
 
@@ -661,7 +664,8 @@ function angularMounts(context: ResolutionContext, routes: readonly Node[]): Ang
   return mounts;
 }
 
-const workspaceRoots = new WeakMap<ResolutionContext, Map<string, string | null>>();
+/** Per context, renewed with the route list. */
+const workspaceRoots = new WeakMap<ResolutionContext, { source: readonly Node[]; memo: Map<string, string | null> }>();
 
 /**
  * The app a routes file belongs to. An Angular workspace — the directory an
@@ -672,8 +676,10 @@ const workspaceRoots = new WeakMap<ResolutionContext, Map<string, string | null>
  * workspace, the conventional app root.
  */
 function angularAppRoot(filePath: string, context: ResolutionContext): string {
-  let memo = workspaceRoots.get(context);
-  if (!memo) workspaceRoots.set(context, (memo = new Map()));
+  const source = context.getNodesByKind('route');
+  let entry = workspaceRoots.get(context);
+  if (!entry || entry.source !== source) workspaceRoots.set(context, (entry = { source, memo: new Map() }));
+  const memo = entry.memo;
   const slash = filePath.lastIndexOf('/');
   const dir = slash < 0 ? '' : filePath.slice(0, slash);
   let found = memo.get(dir);
@@ -693,6 +699,11 @@ function angularAppRoot(filePath: string, context: ResolutionContext): string {
 
 export type AngularRouteTable = RootedRouteTable;
 
+/** True for a route the table holds: this resolver's, at an absolute path. */
+function inAngularTable(node: Node): boolean {
+  return isAngularRoute(node) && node.name.startsWith('/');
+}
+
 const tables = new WeakMap<ResolutionContext, AngularRouteTable>();
 
 export function angularRouteTable(context: ResolutionContext): AngularRouteTable {
@@ -702,7 +713,7 @@ export function angularRouteTable(context: ResolutionContext): AngularRouteTable
   const byRoot = new Map<string, RouteTable>();
   const byFile = new Map<string, Node>();
   for (const node of all) {
-    if (!isAngularRoute(node) || !node.name.startsWith('/')) continue;
+    if (!inAngularTable(node)) continue;
     const root = angularAppRoot(node.filePath, context);
     let t = byRoot.get(root);
     if (!t) byRoot.set(root, (t = { source: all, exact: new Map(), dynamic: [] }));
@@ -758,6 +769,23 @@ export function angularRouteTable(context: ResolutionContext): AngularRouteTable
   const table: AngularRouteTable = { source: all, byRoot };
   tables.set(context, table);
   return table;
+}
+
+const appCounts = new WeakMap<ResolutionContext, { source: readonly Node[]; count: number }>();
+
+/**
+ * How many apps the table splits into — `byRoot.size` of
+ * {@link angularRouteTable}, counted from the routes alone: building the table
+ * reads every file that mounts or redirects.
+ */
+function angularAppCount(context: ResolutionContext): number {
+  const all = context.getNodesByKind('route');
+  const cached = appCounts.get(context);
+  if (cached && cached.source === all) return cached.count;
+  const roots = new Set<string>();
+  for (const node of all) if (inAngularTable(node)) roots.add(angularAppRoot(node.filePath, context));
+  appCounts.set(context, { source: all, count: roots.size });
+  return roots.size;
 }
 
 /**
@@ -846,7 +874,7 @@ export function namesSomewhere(href: HrefLiteral | null): HrefLiteral | null {
 /** A class property's initializer, read from its body: `routerLinkAbout = publicRoutes.about.routerLink;`. */
 export function propertyInitializer(owner: Node, name: string, content: string): string | null {
   const body = content.split('\n').slice(owner.startLine - 1, owner.endLine).join('\n');
-  const decl = new RegExp(String.raw`(?:^|[\s;{])(?:(?:public|private|protected|readonly|static|override)\s+)*${name}\s*(?::[^=;\n]+)?=\s*`).exec(body);
+  const decl = new RegExp(String.raw`(?:^|[\s;{])(?:(?:public|private|protected|readonly|static|override)\s+)*${escapeRegExp(name)}\s*(?::[^=;\n]+)?=\s*`).exec(body);
   if (!decl) return null;
   let i = decl.index + decl[0].length;
   const start = i;
@@ -970,6 +998,17 @@ export const angularRouterResolver: FrameworkResolver = {
     return NAV_CALL.test(name) || LAZY_COMPONENT_REF.test(name) || LAYOUT_REF.test(name);
   },
 
+  navigation: {
+    tails: ['navigate', 'navigateByUrl', 'createUrlTree', 'parseUrl'],
+    // A call matches against its own app's table — or, in a workspace of one
+    // app, against that app's from anywhere, a shared library included
+    // (`angularRoutesFor`).
+    scope: (route, context) => {
+      if (!inAngularTable(route)) return null;
+      return angularAppCount(context) === 1 ? [''] : [angularAppRoot(route.filePath, context)];
+    },
+  },
+
   extract(filePath: string, content: string): FrameworkExtractionResult {
     if (!/\.[cm]?ts$/.test(filePath) || filePath.endsWith('.d.ts')) return { nodes: [], references: [] };
     const { routes } = parseAngularRoutes(content);
@@ -1054,8 +1093,7 @@ export const angularRouterResolver: FrameworkResolver = {
     // `navigate(['..', id], { relativeTo: this.route })` goes somewhere relative to here.
     const extras = nthArgumentText(lines, ref.line, ref.column, verb, 1);
     if (extras && /\brelativeTo\b/.test(extras)) return null;
-    const owner = context
-      .getNodesInFile(ref.filePath)
+    const owner = nodesAroundLine(context, ref.filePath, ref.line)
       .filter((n) => n.kind === 'class' && n.startLine <= ref.line && n.endLine >= ref.line)
       .reduce<Node | null>((inner, n) => (!inner || n.startLine >= inner.startLine ? n : inner), null);
     const href = angularDestination(arg, ref.filePath, owner, context, 0, true);

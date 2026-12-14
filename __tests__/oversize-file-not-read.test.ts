@@ -8,7 +8,6 @@ import { MAX_SOURCE_FILE_SIZE_BYTES } from '../src/file-limits';
 import { hasDriftedOnDisk, readFileShape } from '../src/ui-server/api/source';
 import { ToolHandler } from '../src/mcp/tools';
 import { validateAnswerFiles } from '../src/mcp/answer-freshness';
-import { MAX_SOURCE_FILE_SIZE_BYTES } from '../src/file-limits';
 
 /**
  * A file over the size limit is stored as skipped without ever being read

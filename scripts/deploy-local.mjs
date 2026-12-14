@@ -8,10 +8,72 @@ import { execFileSync } from 'node:child_process';
 const source = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const run = (cmd, args, cwd = source, env = process.env) =>
   execFileSync(cmd, args, { cwd, env, stdio: 'inherit' });
+
+/**
+ * Workstation test controls for the deployment's build/test children.
+ *
+ * The documented production entry is the networked parent
+ * (`aw run --project codegraph -- npm run deploy:local -- <HEAD>`): it keeps
+ * the git guards, staging copies, the networked staged `upgrade --check`,
+ * the final clean/HEAD recheck and the atomic activation itself. Every
+ * dependency/build/test child instead runs through the workstation SafeTest
+ * wrapper (admission, memory boundary, deadline, descendant cleanup), from
+ * the real maintained source checkout as cwd — a release-directory cwd would
+ * select SafeTest's discarded-overlay route and lose the staged install.
+ * `CODEGRAPH_SAFE_TEST` overrides the wrapper path; otherwise the nearest
+ * ancestor `scripts/safe_test.py` of this source checkout is used, falling
+ * back to `~/AgentWorkspace/scripts/safe_test.py`.
+ */
+export function findSafeTest(from = source, env = process.env) {
+  if (env.CODEGRAPH_SAFE_TEST) return env.CODEGRAPH_SAFE_TEST;
+  for (let dir = from; ;) {
+    const candidate = path.join(dir, 'scripts', 'safe_test.py');
+    if (fs.existsSync(candidate)) return candidate;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return path.join(os.homedir(), 'AgentWorkspace', 'scripts', 'safe_test.py');
+}
+
+/** The exact SafeTest argv for one guarded child (exported for regression coverage). */
+export function safeTestInvocation(safeTest, cmd, args, { cwd = source, profile, diskWriteLimit, because } = {}) {
+  const argv = [safeTest, 'run'];
+  if (profile) argv.push('--profile', profile);
+  if (diskWriteLimit) argv.push('--disk-write-limit', String(diskWriteLimit), '--because', because);
+  argv.push('--cwd', cwd, '--', cmd, ...args);
+  return argv;
+}
+
+const safeTest = findSafeTest();
+
+/** Run one dependency/build/test child under SafeTest controls; fails closed when the wrapper is absent. */
+function runGuarded(cmd, args, { cwd = source, env = process.env, profile, diskWriteLimit, because } = {}) {
+  if (!fs.existsSync(safeTest))
+    throw new Error(`SafeTest wrapper not found at ${safeTest}; deployment build/test children require workstation SafeTest controls (set CODEGRAPH_SAFE_TEST to the wrapper path).`);
+  execFileSync('python3', safeTestInvocation(safeTest, cmd, args, { cwd, profile, diskWriteLimit, because }),
+    { cwd: source, env, stdio: 'inherit' });
+}
+
 const git = (...args) => execFileSync('git', args, { cwd: source, encoding: 'utf8' }).trim();
 const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
 const dataRoot = path.join(os.homedir(), '.local/share/codegraph');
 const binRoot = path.join(os.homedir(), '.local/bin');
+
+/**
+ * Identity gate for the staged release, applied after the staged
+ * `upgrade --check` has freshly fetched the maintained ref. The output must
+ * name the staged revision as the maintained fork, AND the fetched
+ * `origin/agentworkspace` ref must still be that exact revision — a remote
+ * that advanced during preparation refuses here, before activation, leaving
+ * the installed release untouched. Exported for regression coverage.
+ */
+export function assertStagedIdentity(upgradeOutput, revision, remoteRevision) {
+  if (!upgradeOutput.includes(`AgentWorkspace CodeGraph ${revision}`) || !upgradeOutput.includes('maintained fork'))
+    throw new Error('Staged update command did not use the maintained fork.');
+  if (remoteRevision !== revision)
+    throw new Error(`Maintained remote advanced during deployment (${remoteRevision} != staged ${revision}); staged release refused, installed version preserved.`);
+}
 
 export function activate(release, data, bin, check) {
   check();
@@ -60,10 +122,25 @@ function main(args) {
   }
   if (git('rev-parse', 'origin/agentworkspace') !== revision)
     throw new Error('Push the exact source revision before deploying it.');
-  run('npm', ['ci', '--no-audit', '--no-fund']);
-  run('npm', ['run', 'build:kernel'], source, { ...process.env, CARGO_BUILD_JOBS: '2' });
-  run('npm', ['run', 'build']);
-  run(process.execPath, ['--liftoff-only', '--test', '__tests__/source-compatibility.test.cjs']);
+  // Dependency/build/test children run under SafeTest controls (see
+  // runGuarded above); this production parent stays networked for the git
+  // guards and the staged `upgrade --check` fetch below. `npm ci` as the
+  // first two words is SafeTest's direct-download exception, so dependency
+  // installs keep the network they need inside their guarded run.
+  runGuarded('npm', ['ci', '--no-audit', '--no-fund']);
+  runGuarded('npm', ['run', 'build:kernel'], {
+    env: { ...process.env, CARGO_BUILD_JOBS: '2' }, profile: 'heavy',
+    // Measured basis (not an estimate): a fresh cargo build in this checkout
+    // under SafeTest was stopped at 213241856 B process-accounted writes,
+    // over the 209715200 B (200MB) default limit, with the target incomplete
+    // (wait-run-08e76ecc1500 / safe-test test-psktkmsx.log, 2026-12-14); the
+    // completed target directory measures ~297MiB. Raise only this child's
+    // budget to 1GiB, with the written reason SafeTest requires.
+    diskWriteLimit: '1GiB',
+    because: 'fresh cargo kernel build measured stopped at 213241856B over the 200MB default (test-psktkmsx.log); completed target ~297MiB',
+  });
+  runGuarded('npm', ['run', 'build'], { profile: 'heavy' });
+  runGuarded(process.execPath, ['--liftoff-only', '--test', '__tests__/source-compatibility.test.cjs']);
   // Release conformance runs once, against the staged artifact in activate()
   // below (CODEGRAPH_TEST_DIST=<release>/lib/dist, release node). Running the
   // same suite against the source dist first tested nothing extra — the
@@ -93,20 +170,26 @@ function main(args) {
   fs.writeFileSync(path.join(lib, 'package.json'), JSON.stringify(metadata, null, 2) + '\n');
   const lock = JSON.parse(fs.readFileSync(path.join(source, 'package-lock.json')));
   fs.writeFileSync(path.join(lib, 'package-lock.json'), JSON.stringify(lock, null, 2) + '\n');
-  run('npm', ['ci', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund'], lib);
+  // Staged install: SafeTest cwd stays the real maintained source (a release
+  // cwd would select the discarded-overlay route and lose the install), while
+  // `npm ci --prefix <lib>` directs the install into the exact new release.
+  // Keeping `ci` as the first npm words preserves the direct-download exception.
+  runGuarded('npm', ['ci', '--prefix', lib, '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund']);
   fs.copyFileSync(process.execPath, path.join(release, 'node'));
   fs.chmodSync(path.join(release, 'node'), 0o755);
   activate(release, dataRoot, binRoot, () => {
-    run(path.join(release, 'node'), ['--liftoff-only', '--test', '__tests__/source-compatibility.test.cjs'], source,
-      { ...process.env, CODEGRAPH_TEST_DIST: path.join(lib, 'dist'), CODEGRAPH_TELEMETRY: '0' });
-    run(path.join(release, 'node'), stagedChecks, source,
-      { ...process.env, CODEGRAPH_TEST_DIST: path.join(lib, 'dist'), CODEGRAPH_TELEMETRY: '0' });
+    const stagedEnv = { ...process.env, CODEGRAPH_TEST_DIST: path.join(lib, 'dist'), CODEGRAPH_TELEMETRY: '0' };
+    runGuarded(path.join(release, 'node'), ['--liftoff-only', '--test', '__tests__/source-compatibility.test.cjs'], { env: stagedEnv });
+    runGuarded(path.join(release, 'node'), stagedChecks, { env: stagedEnv });
     run(path.join(release, 'node'), [path.join(lib, 'dist/bin/codegraph.js'), '--version']);
     const upgrade = execFileSync(path.join(release, 'node'),
       [path.join(lib, 'dist/bin/codegraph.js'), 'upgrade', '--check'],
       { cwd: source, encoding: 'utf8', timeout: 60000 });
-    if (!upgrade.includes(`AgentWorkspace CodeGraph ${revision}`) || !upgrade.includes('maintained fork'))
-      throw new Error('Staged update command did not use the maintained fork.');
+    // The substring checks alone are not identity: the staged command prints
+    // the staged revision before fetching, so 'maintained fork <newer>' would
+    // still pass both. The fetch above has just refreshed
+    // origin/agentworkspace; require that freshly fetched ref to be exact.
+    assertStagedIdentity(upgrade, revision, git('rev-parse', 'origin/agentworkspace'));
     if (git('status', '--porcelain') || git('rev-parse', 'HEAD') !== revision)
       throw new Error('Source changed during deployment; installed version preserved.');
   });

@@ -26,11 +26,20 @@ including idle memory retirement, regrowth, and worker teardown.
 `kernel-wide-comments.test.ts` bounds native and forced-WASM parser regressions and verifies all
 documentation, symbols and references survive long module and body comment runs.
 
-Deploy a clean, pushed commit with:
+Deploy a clean, pushed commit with the networked production parent:
 
 ```sh
-npm run deploy:local -- <full HEAD commit>
+aw run --project codegraph -- npm run deploy:local -- <full HEAD commit>
 ```
+
+The parent keeps the git guards, the staged `upgrade --check` fetch and the
+atomic activation. Its dependency/build/test children run through the
+workstation SafeTest wrapper instead (discovered as the nearest ancestor
+`scripts/safe_test.py`, override with `CODEGRAPH_SAFE_TEST`), from this
+maintained source checkout as cwd; the staged install uses
+`npm ci --prefix <release>/lib ...` from that same source cwd so SafeTest's
+download exception applies and the install lands in the exact new release.
+A child that fails leaves `current` untouched, as before.
 
 Deployment builds the complete app, checks the source fixes, stages an independent
 runtime below `~/.local/share/codegraph/releases`, and checks the staged runtime

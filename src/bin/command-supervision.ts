@@ -1,5 +1,5 @@
 /**
- * Process supervision for long-running CLI commands (`index` / `init --index`).
+ * Process supervision for long-running CLI commands (`index`, `init`, `sync`).
  *
  * Indexing a large repo can run for a while on the main thread, and #999
  * surfaced two ways that goes wrong when nothing is watching it:
@@ -19,7 +19,7 @@
  * switches as `serve` (`CODEGRAPH_NO_WATCHDOG`, `CODEGRAPH_PPID_POLL_MS=0`).
  *
  * Unlike the daemon — whose main thread only does fast, bounded work — the
- * `index`/`init` path runs reference resolution and dynamic-edge synthesis
+ * `index`/`init`/`sync` path runs reference resolution and dynamic-edge synthesis
  * SYNCHRONOUSLY on this thread, and on a large repo that is legitimately many
  * seconds of work. So those spans yield cooperatively to the event loop
  * (`src/resolution/cooperative-yield.ts`) to keep the heartbeat alive; without

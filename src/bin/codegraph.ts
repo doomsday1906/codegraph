@@ -1158,70 +1158,91 @@ program
         process.exit(1);
       }
 
-      const { default: CodeGraph } = await loadCodeGraph();
-      // Explicit route: qualify the on-disk index read-only BEFORE any
-      // writable open — a writable open mutates the database
-      // (journal_mode=WAL, migration, heal) even when sync then refuses,
-      // and an ineligible copied index must be left exactly as found.
-      // openForFullReconcile holds the existing file lock across the
-      // peek and the open, so the file qualified is the file opened.
-      const cg = options.fullReconcile === true
-        ? await CodeGraph.openForFullReconcile(projectPath)
-        : await CodeGraph.open(projectPath);
-
+      const { default: CodeGraph, getDatabasePath, FileLock } = await loadCodeGraph();
+      const dbPath = getDatabasePath(projectPath);
+      const supervision = installCommandSupervision('sync', { progressPaths: [dbPath, `${dbPath}-wal`] });
       try {
-        if (options.quiet) {
-          await cg.sync({ fullReconcile: options.fullReconcile === true });
-          return;
+        // Explicit route: qualify the on-disk index read-only BEFORE any
+        // writable open — a writable open mutates the database
+        // (journal_mode=WAL, migration, heal) even when sync then refuses,
+        // and an ineligible copied index must be left exactly as found.
+        // openForFullReconcile holds the existing file lock across the
+        // peek and the open, so the file qualified is the file opened.
+        const openOrdinarySync = async () => {
+          // The ordinary writable open can also repair an interrupted index.
+          // Credit its actual DB/WAL progress only under the same operation
+          // lock sync() will reacquire; do not open on a foreign writer.
+          const lock = new FileLock(path.join(path.dirname(dbPath), 'codegraph.lock'));
+          try {
+            lock.acquire();
+          } catch (err) {
+            throw new LockUnavailableError(
+              `Sync could not acquire the file lock; retry when the index is available. ${err instanceof Error ? err.message : String(err)}`
+            );
+          }
+          try { return await CodeGraph.open(projectPath); }
+          finally { lock.release(); }
+        };
+        const cg = options.fullReconcile === true
+          ? await CodeGraph.openForFullReconcile(projectPath)
+          : await openOrdinarySync();
+
+        try {
+          if (options.quiet) {
+            await cg.sync({ fullReconcile: options.fullReconcile === true });
+            return;
+          }
+
+          const clack = await importESM('@clack/prompts');
+          clack.intro('Syncing CodeGraph');
+
+          process.stdout.write(`${colors.dim}${getGlyphs().rail}${colors.reset}\n`);
+          const progress = createShimmerProgress();
+
+          const result = await cg.sync({
+            onProgress: progress.onProgress,
+            fullReconcile: options.fullReconcile === true,
+          }).finally(() => progress.stop());
+
+          const totalChanges = result.filesAdded + result.filesModified + result.filesRemoved;
+          // Sync re-reads changed files only, so a file left alone keeps what an
+          // older engine extracted from it, and the index isn't up to date however
+          // little changed. It warns and carries on: the git hooks discard this
+          // output, so a refusal would quietly stop them after every upgrade.
+          const staleIndex = cg.isIndexStale();
+
+          if (totalChanges === 0 && !result.pendingRefsProcessed) {
+            clack.log.info(staleIndex ? 'No files changed' : 'Already up to date');
+          } else if (totalChanges > 0) {
+            clack.log.success(`Synced ${formatNumber(totalChanges)} changed files`);
+            const details: string[] = [];
+            if (result.filesAdded > 0) details.push(`Added: ${result.filesAdded}`);
+            if (result.filesModified > 0) details.push(`Modified: ${result.filesModified}`);
+            if (result.filesRemoved > 0) details.push(`Removed: ${result.filesRemoved}`);
+            clack.log.info(`${details.join(', ')} ${getGlyphs().dash} ${formatNumber(result.nodesUpdated)} nodes in ${formatDuration(result.durationMs)}`);
+          }
+
+          if (result.pendingRefsProcessed) {
+            const unresolved = result.pendingRefsUnresolved
+              ? ` (${formatNumber(result.pendingRefsUnresolved)} unresolved)` : '';
+            clack.log.info(`Resolved ${formatNumber(result.pendingRefsResolved ?? 0)} pending references${unresolved}`);
+          }
+
+          if (staleIndex) {
+            clack.log.warn('This index was built by an older CodeGraph engine, and sync only re-reads changed files. Run "codegraph index" for a full rebuild.');
+          }
+
+          // Up to date and still not whole: the files left out for their size,
+          // whether or not this sync touched them.
+          const oversize = describeOversizeFiles(cg.getIndexHealth().oversize, getMaxSourceFileSizeBytes(cg.getProjectRoot()));
+          if (oversize) clack.log.warn(oversize);
+
+          clack.outro('Done');
+        } finally {
+          cg.destroy();
         }
-
-        const clack = await importESM('@clack/prompts');
-        clack.intro('Syncing CodeGraph');
-
-        process.stdout.write(`${colors.dim}${getGlyphs().rail}${colors.reset}\n`);
-        const progress = createShimmerProgress();
-
-        const result = await cg.sync({
-          onProgress: progress.onProgress,
-          fullReconcile: options.fullReconcile === true,
-        }).finally(() => progress.stop());
-
-        const totalChanges = result.filesAdded + result.filesModified + result.filesRemoved;
-        // Sync re-reads changed files only, so a file left alone keeps what an
-        // older engine extracted from it, and the index isn't up to date however
-        // little changed. It warns and carries on: the git hooks discard this
-        // output, so a refusal would quietly stop them after every upgrade.
-        const staleIndex = cg.isIndexStale();
-
-        if (totalChanges === 0 && !result.pendingRefsProcessed) {
-          clack.log.info(staleIndex ? 'No files changed' : 'Already up to date');
-        } else if (totalChanges > 0) {
-          clack.log.success(`Synced ${formatNumber(totalChanges)} changed files`);
-          const details: string[] = [];
-          if (result.filesAdded > 0) details.push(`Added: ${result.filesAdded}`);
-          if (result.filesModified > 0) details.push(`Modified: ${result.filesModified}`);
-          if (result.filesRemoved > 0) details.push(`Removed: ${result.filesRemoved}`);
-          clack.log.info(`${details.join(', ')} ${getGlyphs().dash} ${formatNumber(result.nodesUpdated)} nodes in ${formatDuration(result.durationMs)}`);
-        }
-
-        if (result.pendingRefsProcessed) {
-          const unresolved = result.pendingRefsUnresolved
-            ? ` (${formatNumber(result.pendingRefsUnresolved)} unresolved)` : '';
-          clack.log.info(`Resolved ${formatNumber(result.pendingRefsResolved ?? 0)} pending references${unresolved}`);
-        }
-
-        if (staleIndex) {
-          clack.log.warn('This index was built by an older CodeGraph engine, and sync only re-reads changed files. Run "codegraph index" for a full rebuild.');
-        }
-
-        // Up to date and still not whole: the files left out for their size,
-        // whether or not this sync touched them.
-        const oversize = describeOversizeFiles(cg.getIndexHealth().oversize, getMaxSourceFileSizeBytes(cg.getProjectRoot()));
-        if (oversize) clack.log.warn(oversize);
-
-        clack.outro('Done');
       } finally {
-        cg.destroy();
+        supervision.stop();
       }
     } catch (err) {
       if (!options.quiet) {

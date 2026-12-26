@@ -673,10 +673,14 @@ export class CodeGraph {
       clearTimeout(this.deferredSynthesisTimer);
       this.deferredSynthesisTimer = null;
     }
-    // Release file lock if held
+    // SQLite may checkpoint on close. Keep an owned operation lock through
+    // that actual work so the liveness watchdog can credit its disk progress.
+    // A reader, a repeated close or a foreign writer must not block closure.
+    if (!this.hasRebuildLock && this.db.isOpen() && !this.db.readOnly) {
+      try { this.fileLock.acquire(); } catch { /* close even if another writer owns it */ }
+    }
     this.hasRebuildLock = false;
-    this.fileLock.release();
-    this.db.close();
+    try { this.db.close(); } finally { this.fileLock.release(); }
   }
 
   /**

@@ -44,12 +44,11 @@
  * but the disk can: a wedged CPU loop makes no forward progress on the DB
  * files, while a slow store advances them. When the caller supplies
  * `progressPaths` (the SQLite DB + `-wal`), the child checks them at each
- * silent timeout: size/mtime advanced ⇒ defer the kill and keep watching;
- * unchanged ⇒ kill as before. Deferral is bounded by a hard cap
- * (`PROGRESS_CAP_MULTIPLIER` × timeout) of continuous silence, so a wedge
- * coinciding with unrelated file activity — or I/O hung beyond all reason —
- * still dies. A true wedge with no disk progress dies at the base timeout,
- * exactly as before.
+ * silent timeout: size/mtime advanced under this process's existing
+ * codegraph.lock ⇒ defer the kill and keep watching. A foreign writer's
+ * activity is not progress for this process. Continued owned progress is
+ * never a reason to kill: the first timeout without it still recovers a
+ * genuinely wedged loop.
  *
  * **Every index the process writes counts (#2404).** An MCP server syncs on
  * its main thread too, and not only the project it was armed for: the shared
@@ -69,14 +68,6 @@ import { spawn, ChildProcess } from 'child_process';
 
 /** Default: 60s — ~300× shorter than the 5h #850 wedge, far longer than any real main-thread block. */
 export const DEFAULT_WATCHDOG_TIMEOUT_MS = 60_000;
-
-/**
- * Hard cap on disk-progress deferral: after this many timeouts' worth of
- * CONTINUOUS heartbeat silence the process is killed even if the watched files
- * keep advancing (a wedge coinciding with unrelated file writes, or I/O hung
- * beyond any legitimate statement). 10× the 60s default ⇒ 10 minutes.
- */
-export const PROGRESS_CAP_MULTIPLIER = 10;
 
 /** `true` for `1/true/yes/on` (case-insensitive); `false` otherwise. */
 function isEnvTruthy(raw: string | undefined): boolean {
@@ -132,8 +123,8 @@ const CHILD_SOURCE = `
 const fs = require('fs');
 const parentPid = Number(process.argv[1]);
 const timeoutMs = Number(process.argv[2]);
-const capMs = Number(process.argv[3]);
-const progressPaths = process.argv.slice(4);
+const progressPaths = process.argv.slice(3);
+const path = require('path');
 const secs = Math.round(timeoutMs / 1000);
 function kill(extra) {
   // Timestamped so daemon.log kills can be correlated with anything (#1431) —
@@ -142,35 +133,42 @@ function kill(extra) {
   try { process.kill(parentPid, 'SIGKILL'); } catch (e) {}
   process.exit(0);
 }
-// Fingerprint of the watched files (size + mtime). A change between checks is
-// forward disk progress — a slow synchronous SQLite statement, not a wedge.
-function snap() {
-  let s = '';
-  for (const p of progressPaths) {
-    try { const st = fs.statSync(p); s += st.size + ':' + st.mtimeMs + ';'; } catch (e) { s += 'x;'; }
-  }
-  return s;
+// Only an actual index operation owned by the watched parent can be credited.
+// The long-lived writer.pid alone cannot distinguish a foreign CLI sync.
+function owns(file) {
+  let fd;
+  try {
+    fd = fs.openSync(path.join(path.dirname(file), 'codegraph.lock'),
+      fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0) | (fs.constants.O_NOFOLLOW || 0));
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size < 1 || st.size > 20) return false;
+    const buf = Buffer.alloc(20);
+    const n = fs.readSync(fd, buf, 0, 20, 0);
+    return buf.subarray(0, n).toString() === String(parentPid);
+  } catch (e) { return false; }
+  finally { if (fd !== undefined) try { fs.closeSync(fd); } catch (e) {} }
 }
-let lastSnap = progressPaths.length ? snap() : '';
+// Fingerprint each file independently: activity on a foreign project must
+// not be credited merely because the parent owns some other project.
+function snap() {
+  return progressPaths.map(p => {
+    try { const st = fs.statSync(p); return st.isFile() ? st.size + ':' + st.mtimeMs : null; }
+    catch (e) { return null; }
+  });
+}
+let lastSnap = snap();
 let lastSnapAt = Date.now();
-let silentSince = null; // start of the current continuous-silence episode
 function onTimeout() {
-  if (!progressPaths.length) return kill('');
-  const now = Date.now();
-  if (silentSince === null) silentSince = now - timeoutMs; // silence began ~one timeout ago
   const cur = snap();
-  if (cur !== lastSnap && now - silentSince < capMs) {
-    // The event loop is blocked but the DB files are advancing: a legitimate
-    // long store on slow storage. Defer, re-baseline, keep watching.
+  if (cur.some((v, i) => v !== null && v !== lastSnap[i] && owns(progressPaths[i]))) {
     lastSnap = cur;
     timer = setTimeout(onTimeout, timeoutMs);
     return;
   }
-  kill(cur !== lastSnap ? ' despite ongoing disk activity (hard cap ' + Math.round(capMs / 1000) + 's reached)' : '');
+  kill('');
 }
 let timer = setTimeout(onTimeout, timeoutMs);
 process.stdin.on('data', () => {
-  silentSince = null;
   // Keep the baseline fresh while healthy (throttled — a stat per second).
   if (progressPaths.length) {
     const t = Date.now();
@@ -189,27 +187,38 @@ process.stdin.resume();
  * the kill notice match {@link CHILD_SOURCE}; `read -t` times out with >128.
  */
 const BASH_CHILD_SOURCE = `
-P=$1 T=$2 C=$3; shift 3
+P=$1 T=$2; shift 2
 W=$((T / 1000)).$(printf %03d $((T % 1000)))
-snap() { local s= p; for p; do s+="$(stat -c %s:%y -- "$p" 2>/dev/null || echo x);"; done; printf %s "$s"; }
+owns() {
+  local lock="\${1%/*}/codegraph.lock" size owner
+  [[ -f "$lock" && ! -L "$lock" ]] || return 1
+  size=$(stat -c %s -- "$lock" 2>/dev/null) || return 1
+  ((size == \${#P})) || return 1
+  owner=$(<"$lock")
+  [[ "$owner" == "$P" ]]
+}
+fingerprint() { [[ -f "$1" ]] && stat -c %s:%y -- "$1" 2>/dev/null; }
+snap() { local i=0 p; for p; do last[i]=$(fingerprint "$p"); ((i+=1)); done; }
 die() {
   printf '[%s] [CodeGraph] Main thread unresponsive for ~%ss%s — killing the wedged process so a fresh one can start (#850). Disable with CODEGRAPH_NO_WATCHDOG=1.\\n' "$(date -u +%FT%T.%3NZ)" $(((T + 500) / 1000)) "$1" >&2
   kill -9 "$P" 2>/dev/null; exit 0
 }
-last=; (($#)) && last=$(snap "$@"); at=$SECONDS; silent=
+declare -a last
+snap "$@"; at=$SECONDS
 while :; do
   IFS= read -r -t "$W" _; rc=$?
   if ((rc == 0)); then
-    silent=
-    if (($#)) && ((SECONDS - at >= 1)); then last=$(snap "$@"); at=$SECONDS; fi
+    if (($#)) && ((SECONDS - at >= 1)); then snap "$@"; at=$SECONDS; fi
     continue
   fi
   ((rc > 128)) || exit 0
-  (($#)) || die ''
-  now=$(date +%s%3N); [ -n "$silent" ] || silent=$((now - T))
-  cur=$(snap "$@")
-  if [ "$cur" != "$last" ] && ((now - silent < C)); then last=$cur; continue; fi
-  [ "$cur" != "$last" ] && die " despite ongoing disk activity (hard cap $((C / 1000))s reached)"
+  progress=0; i=0
+  for p; do
+    cur=$(fingerprint "$p")
+    if [[ -n "$cur" && "$cur" != "\${last[i]}" ]] && owns "$p"; then progress=1; fi
+    last[i]=$cur; ((i+=1))
+  done
+  ((progress)) && continue
   die ''
 done
 `;
@@ -226,7 +235,8 @@ export interface WatchdogOptions {
   /**
    * Files whose size/mtime advancing counts as forward progress (the SQLite
    * DB + `-wal` for an in-process indexer). With paths supplied, a silent
-   * timeout only kills when the files did NOT advance — see the header. The
+   * timeout only kills when no file advanced under this process's
+   * codegraph.lock — see the header. The
    * files of other indexes the process comes to write join at runtime through
    * {@link addWatchdogProgressPaths}; with neither, a silent timeout kills.
    */
@@ -290,13 +300,13 @@ interface WatchdogChild {
 }
 
 /** Spawn a watchdog child for `paths`, or null when it can't be spawned. */
-function spawnWatchdogChild(timeoutMs: number, checkMs: number, capMs: number, paths: readonly string[]): WatchdogChild | null {
+function spawnWatchdogChild(timeoutMs: number, checkMs: number, paths: readonly string[]): WatchdogChild | null {
   let child: ChildProcess;
   try {
     // No execArgv inheritance (unlike Worker), so the child carries none of our
     // V8 flags — it runs no WASM and needs none. stderr inherits the parent's
     // fd 2 so the kill notice lands wherever the parent logs (daemon.log).
-    const [command, args] = watchdogCommand([String(process.pid), String(timeoutMs), String(capMs), ...paths]);
+    const [command, args] = watchdogCommand([String(process.pid), String(timeoutMs), ...paths]);
     child = spawn(
       command,
       args,
@@ -354,11 +364,10 @@ export function installMainThreadWatchdog(options: WatchdogOptions = {}): Watchd
 
   const timeoutMs = parseWatchdogTimeoutMs(process.env.CODEGRAPH_WATCHDOG_TIMEOUT_MS);
   const checkMs = deriveCheckIntervalMs(timeoutMs);
-  const capMs = timeoutMs * PROGRESS_CAP_MULTIPLIER;
   const armedPaths = options.progressPaths ?? [];
   const watchedPaths = (): string[] => [...new Set([...armedPaths, ...addedProgressPaths.keys()])];
 
-  let current = spawnWatchdogChild(timeoutMs, checkMs, capMs, watchedPaths());
+  let current = spawnWatchdogChild(timeoutMs, checkMs, watchedPaths());
   if (!current) return null;
 
   // Heartbeat: a byte per tick. When the main thread wedges, these stop and the
@@ -380,7 +389,7 @@ export function installMainThreadWatchdog(options: WatchdogOptions = {}): Watchd
     if (!current) return;
     const paths = watchedPaths();
     if (paths.length === current.paths.length && paths.every((p) => current!.paths.includes(p))) return;
-    const next = spawnWatchdogChild(timeoutMs, checkMs, capMs, paths);
+    const next = spawnWatchdogChild(timeoutMs, checkMs, paths);
     if (!next) return;
     const previous = current;
     current = next;

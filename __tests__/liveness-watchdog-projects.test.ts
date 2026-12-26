@@ -67,8 +67,15 @@ interface Outcome {
  * `timeoutMs`. Resolves once the process and its watchdog child are gone (the
  * child shares the process's stderr, where it writes its kill notice).
  */
-function runChild(body: string, timeoutMs: number, hardTimeoutMs = 15_000): Promise<Outcome> {
-  const child = spawn(process.execPath, ['-e', body], {
+function runChild(body: string, timeoutMs: number, hardTimeoutMs = 15_000, ownedFiles: string[] = []): Promise<Outcome> {
+  const setup = `
+    const { FileLock: FixtureFileLock } = require(${JSON.stringify(path.resolve(__dirname, '../dist/utils.js'))});
+    const fixturePath = require('path');
+    for (const dir of new Set(${JSON.stringify(ownedFiles)}.map(p => fixturePath.dirname(p)))) {
+      new FixtureFileLock(fixturePath.join(dir, 'codegraph.lock')).acquire();
+    }
+  `;
+  const child = spawn(process.execPath, ['-e', setup + body], {
     env: { ...process.env, CODEGRAPH_NO_WATCHDOG: '0', CODEGRAPH_WATCHDOG_TIMEOUT_MS: String(timeoutMs) },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -129,7 +136,7 @@ describe('files added to the watchdog at runtime (#2404)', () => {
         installMainThreadWatchdog();
         addWatchdogProgressPaths([${JSON.stringify(file)}]);
         setTimeout(() => { ${block(2500)} }, 200);
-      `, 500),
+      `, 500, 15_000, [file]),
       growFile(file, 3500),
     ]);
     expectSurvived(r);
@@ -151,7 +158,7 @@ describe('files added to the watchdog at runtime (#2404)', () => {
           addWatchdogProgressPaths([${JSON.stringify(db)}, ${JSON.stringify(wal)}]);
           ${block(2500)}
         }, 200);
-      `, 500),
+      `, 500, 15_000, [wal]),
       growFile(wal, 3500),
     ]);
     expectSurvived(r);
@@ -166,7 +173,7 @@ describe('files added to the watchdog at runtime (#2404)', () => {
         addWatchdogProgressPaths([${JSON.stringify(file)}]);
         installMainThreadWatchdog();
         setTimeout(() => { ${block(2500)} }, 200);
-      `, 500),
+      `, 500, 15_000, [file]),
       growFile(file, 3500),
     ]);
     expectSurvived(r);
@@ -184,7 +191,7 @@ describe('files added to the watchdog at runtime (#2404)', () => {
         first();
         first(); // idempotent: must not drop the second registration
         setTimeout(() => { ${block(2500)} }, 200);
-      `, 500),
+      `, 500, 15_000, [file]),
       growFile(file, 3500),
     ]);
     expectSurvived(r);
@@ -199,7 +206,7 @@ describe('files added to the watchdog at runtime (#2404)', () => {
         installMainThreadWatchdog();
         const drop = addWatchdogProgressPaths([${JSON.stringify(file)}]);
         setTimeout(() => { drop(); setTimeout(() => { ${block(2500)} }, 100); }, 100);
-      `, 500),
+      `, 500, 15_000, [file]),
       growFile(file, 3500),
     ]);
     expectKilled(r);
@@ -275,7 +282,7 @@ describe('files added to the watchdog at runtime (#2404)', () => {
       installMainThreadWatchdog();
       addWatchdogProgressPaths([${JSON.stringify(file)}]);
       setTimeout(() => { ${block(2400)} }, 200);
-    `, 1500);
+    `, 1500, 15_000, [file]);
     expectKilled(r);
   }, 20_000);
 });
@@ -309,11 +316,14 @@ describe('another project this process writes (#2404)', () => {
           await new Promise((resolve) => setTimeout(resolve, 50)); // dropped files re-arm on the next turn
         }
         require('fs').writeSync(1, 'BLOCKING\\n');
+        const storeLock = new FixtureFileLock(fixturePath.join(fixturePath.dirname(${JSON.stringify(b.db)}), 'codegraph.lock'));
+        storeLock.acquire();
         const db = new DatabaseSync(${JSON.stringify(b.db)});
         db.exec('CREATE TABLE IF NOT EXISTS store_2404 (x BLOB)');
         const end = Date.now() + 3000;
         while (Date.now() < end) db.exec('INSERT INTO store_2404 VALUES (randomblob(2048))');
         db.close();
+        storeLock.release();
         process.exit(5);
       });
     `, 1000);
@@ -343,4 +353,87 @@ describe('another project this process writes (#2404)', () => {
     const r = await attachAndStore(a, b, { release: true });
     expectKilled(r);
   }, 20_000);
+});
+
+
+describe('close keeps existing exact operation ownership through native SQLite close', () => {
+  function graphAndLock(readOnly = false) {
+    const root = tempDir();
+    CodeGraph.initSync(root).close();
+    const graph = CodeGraph.openSync(root, { readOnly });
+    const lock = path.join(getCodeGraphDir(root), 'codegraph.lock');
+    const db = (graph as unknown as { db: { close(): void } }).db;
+    return { graph, lock, db };
+  }
+
+  it('writable close holds its own FileLock through actual native close and releases it', () => {
+    const { graph, lock, db } = graphAndLock();
+    const close = db.close.bind(db);
+    let observed = false;
+    db.close = () => {
+      expect(fs.readFileSync(lock, 'utf8')).toBe(String(process.pid));
+      observed = true;
+      close();
+    };
+    try {
+      graph.close();
+      expect(observed).toBe(true);
+      expect(fs.existsSync(lock)).toBe(false);
+      db.close = close;
+      graph.close(); // already closed
+      expect(fs.existsSync(lock)).toBe(false);
+    } finally { db.close = close; graph.close(); }
+  });
+
+  it('releases exact owned lock even if native close throws', () => {
+    const { graph, lock, db } = graphAndLock();
+    const close = db.close.bind(db);
+    db.close = () => { throw new Error('private close fixture'); };
+    try {
+      expect(() => graph.close()).toThrow('private close fixture');
+      expect(fs.existsSync(lock)).toBe(false);
+    } finally { db.close = close; graph.close(); }
+  });
+
+  it('read-only close does not create an operation lock', () => {
+    const { graph, lock, db } = graphAndLock(true);
+    const close = db.close.bind(db);
+    db.close = () => {
+      expect(fs.existsSync(lock)).toBe(false);
+      close();
+    };
+    try { graph.close(); } finally { db.close = close; graph.close(); }
+  });
+
+  it('foreign live lock does not prevent close and is never removed', async () => {
+    const { graph, lock, db } = graphAndLock();
+    const child = spawn(process.execPath, ['-e', `
+      const { FileLock } = require(${JSON.stringify(path.resolve(__dirname, '../dist/utils.js'))});
+      const lock = new FileLock(${JSON.stringify(lock)});
+      lock.acquire();
+      process.stdout.write('held');
+      process.stdin.resume();
+      process.stdin.on('end', () => lock.release());
+    `], { stdio: ['pipe', 'pipe', 'inherit'] });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        child.once('error', reject);
+        child.once('exit', () => reject(new Error('private lock holder exited early')));
+        child.stdout.once('data', () => resolve());
+      });
+      const close = db.close.bind(db);
+      db.close = () => {
+        expect(fs.readFileSync(lock, 'utf8')).toBe(String(child.pid));
+        close();
+      };
+      try {
+        graph.close();
+        expect(fs.readFileSync(lock, 'utf8')).toBe(String(child.pid));
+      } finally { db.close = close; graph.close(); }
+    } finally {
+      child.stdin.end();
+      if (child.exitCode === null) await new Promise<void>(resolve => child.once('exit', () => resolve()));
+    }
+    expect(fs.existsSync(lock)).toBe(false);
+  });
 });

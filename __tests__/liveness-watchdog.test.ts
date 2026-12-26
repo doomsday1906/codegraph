@@ -65,9 +65,18 @@ describe('liveness watchdog (spawned, real watchdog process)', () => {
     env: Record<string, string>,
     body: string,
     hardTimeoutMs: number,
-    progressPaths?: string[]
+    progressPaths?: string[],
+    ownedPaths = progressPaths ?? [],
+    forceNode = false
   ): Promise<{ code: number | null; signal: NodeJS.Signals | 'TIMEOUT' | null }> {
     const src = `
+      const { FileLock } = require(${JSON.stringify(path.resolve(__dirname, '../dist/utils.js'))});
+      const path = require('path');
+      // Model the real synchronous index lock, not merely unrelated churn.
+      for (const dir of new Set(${JSON.stringify(ownedPaths)}.map(p => path.dirname(p)))) {
+        new FileLock(path.join(dir, 'codegraph.lock')).acquire();
+      }
+      ${forceNode ? "Object.defineProperty(process, 'platform', { value: 'freebsd' });" : ''}
       const { installMainThreadWatchdog } = require(${JSON.stringify(MODULE)});
       installMainThreadWatchdog(${progressPaths ? JSON.stringify({ progressPaths }) : ''});
       ${body}
@@ -194,23 +203,67 @@ describe('liveness watchdog (spawned, real watchdog process)', () => {
     expectKilled(r);
   }, 15000);
 
-  it('kills at the hard cap even with ongoing file activity (bounded deferral)', async () => {
-    const tmp = progressFile();
-    fs.writeFileSync(tmp, 'seed');
-    // Base timeout 300ms ⇒ cap 3s. The loop blocks for 8s with continuous file
-    // growth: deferral carries it past 300ms but the cap kills it around ~3s,
-    // well before its own exit(5).
-    const [r] = await Promise.all([
-      runChild(
+  for (const forceNode of [false, true]) {
+    const backend = forceNode ? 'Node child' : 'native watchdog child';
+    it(`keeps owned synchronous disk progress beyond the former cap (${backend})`, async () => {
+      const tmp = progressFile();
+      fs.writeFileSync(tmp, 'seed');
+      // Former cap: 10 * 300ms = 3s. The watched process itself writes
+      // under its operation lock for 4.5s and exits normally.
+      const r = await runChild(
         { CODEGRAPH_WATCHDOG_TIMEOUT_MS: '300' },
-        'setTimeout(() => { const end = Date.now() + 8000; while (Date.now() < end) {} process.exit(5); }, 200);',
-        15_000,
-        [tmp]
-      ),
-      growFile(tmp, 9000),
-    ]);
-    expectKilled(r);
-  }, 20000);
+        `setTimeout(() => {
+          const fs = require('fs');
+          const end = Date.now() + 4500;
+          while (Date.now() < end) {
+            fs.appendFileSync(${JSON.stringify(tmp)}, 'advance');
+            const next = Date.now() + 50; while (Date.now() < next) {}
+          }
+          process.exit(5);
+        }, 200);`,
+        15_000, [tmp], [tmp], forceNode
+      );
+      expect(r).toEqual({ code: 5, signal: null });
+    }, 20_000);
+
+    it(`kills only after owned progress ceases beyond the former cap (${backend})`, async () => {
+      const tmp = progressFile();
+      fs.writeFileSync(tmp, 'seed');
+      const r = await runChild(
+        { CODEGRAPH_WATCHDOG_TIMEOUT_MS: '300' },
+        `setTimeout(() => {
+          const fs = require('fs');
+          const end = Date.now() + 4500;
+          while (Date.now() < end) {
+            fs.appendFileSync(${JSON.stringify(tmp)}, 'advance');
+            const next = Date.now() + 50; while (Date.now() < next) {}
+          }
+          fs.writeFileSync(${JSON.stringify(tmp + '.ceased')}, 'ceased');
+          while (true) {}
+        }, 200);`,
+        15_000, [tmp], [tmp], forceNode
+      );
+      expect(fs.existsSync(tmp + '.ceased')).toBe(true);
+      expectKilled(r);
+    }, 20_000);
+
+    it(`does not credit a foreign project's churn to an owned stable path (${backend})`, async () => {
+      const own = progressFile();
+      const foreign = progressFile();
+      fs.writeFileSync(own, 'seed');
+      fs.writeFileSync(foreign, 'seed');
+      fs.writeFileSync(path.join(path.dirname(foreign), 'codegraph.lock'), String(process.pid));
+      const [r] = await Promise.all([
+        runChild(
+          { CODEGRAPH_WATCHDOG_TIMEOUT_MS: '500' },
+          'setTimeout(() => { while (true) {} }, 200);',
+          10_000, [own, foreign], [own], forceNode
+        ),
+        growFile(foreign, 1500),
+      ]);
+      expectKilled(r);
+    }, 15_000);
+  }
 
   it('does NOT kill a wedged process when CODEGRAPH_NO_WATCHDOG=1', async () => {
     const { code, signal } = await runChild(

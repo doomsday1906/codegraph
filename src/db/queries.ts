@@ -2684,6 +2684,26 @@ export class QueryBuilder {
     });
   }
 
+  /** Prose fallback: require three consecutive query terms in one
+   * callable’s indexed documentation, near each other in any order. */
+  documentedCallables(terms: string[], limit: number): Node[] {
+    if (terms.length < 3 || this._fts5Available === false) return [];
+    const quoted = terms.map(t => '"' + t.replace(/"/g, '""') + '"');
+    const windows = quoted.slice(2).map((_, i) => 'NEAR(' + quoted.slice(i, i + 3).join(' ') + ')');
+    const match = 'docstring : (' + windows.join(' OR ') + ')';
+    try {
+      const rows = this.db.prepare(`
+        SELECT n.* FROM nodes_fts CROSS JOIN nodes n ON n.rowid = nodes_fts.rowid
+        WHERE nodes_fts MATCH ? AND n.kind IN ('function', 'method')
+        ORDER BY rank LIMIT ?
+      `).all(match, limit) as NodeRow[];
+      return rows.map(rowToNode);
+    } catch {
+      // Older indexes without FTS keep the normal name-based answer.
+      return [];
+    }
+  }
+
   /**
    * FTS5 search with prefix matching
    */

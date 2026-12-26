@@ -1358,6 +1358,25 @@ export class ContextBuilder {
       if (!anyStrong) confidence = 'low';
     }
 
+    // A prose question may describe a behavior without naming its symbol.
+    // Individual keyword searches lose these matches to popular identifiers.
+    // Only supplement weak results, keeping explicit anchors and kinds intact.
+    const leadingName = filteredResults[0]?.node.name.toLowerCase() ?? '';
+    if (!anchored && !options.nodeKinds?.length && !exactFileMatches.length && !copybooks.entries.length
+        && opts.searchLimit > 0 && confTerms.length >= 3
+        && confTerms.filter(term => leadingName.includes(term)).length < 2
+        && !symbolsFromQuery.some(isDistinctiveIdentifier) && this.queries.documentedCallables) {
+      const terms = [...new Set(confTerms)].slice(0, MAX_QUERY_TERMS);
+      const matches = this.queries.documentedCallables(terms, opts.searchLimit)
+        .filter(node => isTestQuery || !isTestFile(node.filePath))
+        .slice(0, Math.ceil(opts.searchLimit / 4));
+      const ids = new Set(matches.map(node => node.id));
+      filteredResults = [
+        ...matches.map(node => ({ node, score: opts.minScore })),
+        ...filteredResults.filter(r => !ids.has(r.node.id)),
+      ].slice(0, opts.searchLimit);
+    }
+
     // Add entry points to subgraph
     for (const result of filteredResults) {
       nodes.set(result.node.id, result.node);

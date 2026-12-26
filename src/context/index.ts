@@ -26,7 +26,7 @@ import { formatContextAsMarkdown, formatContextAsJson } from './formatter';
 import { logDebug } from '../errors';
 import { validatePathWithinRoot, isConfigLeafNode } from '../utils';
 import {
-  isTestFile, extractSearchTerms, scorePathRelevance, getStemVariants, isDistinctiveIdentifier,
+  isTestFile, mentionsTests, extractSearchTerms, scorePathRelevance, getStemVariants, isDistinctiveIdentifier,
   blankNonAsciiWords, splitAtCjkSwitches, meetsQueryWordFloor,
 } from '../search/query-utils';
 import { LOW_CONFIDENCE_MARKER } from './markers';
@@ -55,6 +55,11 @@ const MAX_COPYBOOK_DECLARATION_ENTRIES = 3;
  */
 export const MAX_QUERY_SYMBOLS = 64;
 export const MAX_QUERY_TERMS = 128;
+
+function moduleNameWords(filePath: string): string[] {
+  const stem = path.parse(filePath).name;
+  return stem.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^\p{L}\p{N}]+/u);
+}
 
 /**
  * Extract likely symbol names from a natural language query
@@ -770,6 +775,34 @@ export class ContextBuilder {
       exactMatches = exactMatches.slice(0, Math.ceil(opts.searchLimit * 3));
     }
 
+    // Prose often splits a private helper name into words. Look up bounded
+    // spelling variants only when another word corroborates the module.
+    // Keep inferred names out of explicit anchors and named-symbol exemptions.
+    if (!anchored && symbolsFromQuery.length >= 3) {
+      const words = query.split(/\s+/, MAX_QUERY_SYMBOLS);
+      const variants = new Set<string>();
+      for (const [i, word] of words.entries()) {
+        if (!/^[a-z][a-z0-9]+$/.test(word) || !symbolsFromQuery.includes(word)) continue;
+        variants.add('_' + word);
+        const next = words[i + 1];
+        if (next && /^[a-z][a-z0-9]+$/.test(next) && symbolsFromQuery.includes(next)) {
+          variants.add(word + '_' + next);
+          variants.add('_' + word + '_' + next);
+        }
+      }
+      if (variants.size) {
+        const hits = this.queries.findNodesByExactName([...variants].slice(0, MAX_QUERY_SYMBOLS), {
+          limit: opts.searchLimit * 2,
+          kinds: opts.nodeKinds?.length ? opts.nodeKinds : ['function', 'method'],
+        });
+        for (const r of hits) {
+          const parts = moduleNameWords(r.node.filePath);
+          if (!parts.some(part => symbolsFromQuery.includes(part) && !r.node.name.split('_').includes(part))) continue;
+          if (!exactMatches.some(e => e.node.id === r.node.id)) exactMatches.push(r);
+        }
+      }
+    }
+
     // Step 2c: Match an exact Han filename (with or without its extension).
     // Keep this separate from natural-language terms so partial Chinese words
     // do not become broad FTS queries.
@@ -898,8 +931,7 @@ export class ContextBuilder {
       }
     }
 
-    const queryLower = query.toLowerCase();
-    const isTestQuery = queryLower.includes('test') || queryLower.includes('spec');
+    const isTestQuery = mentionsTests(query);
 
     // Deprioritize test files early so they don't take multi-term boost slots
     if (!isTestQuery) {
@@ -998,12 +1030,15 @@ export class ContextBuilder {
         // separately via substring match on the node name.
         const nameLower = result.node.name.toLowerCase();
         const dirSegments = path.dirname(result.node.filePath).toLowerCase().split('/');
+        // A module often supplies the other half of a qualified lookup.
+        // Only count whole stem words, never a shared extension or infix.
+        const moduleWords = moduleNameWords(result.node.filePath);
         let matchCount = 0;
         for (const group of termGroups) {
           const groupMatches = group.some(term => {
             const inName = nameLower.includes(term);
             const inDir = dirSegments.some(seg => seg === term);
-            return inName || inDir;
+            return inName || inDir || moduleWords.includes(term);
           });
           if (groupMatches) matchCount++;
         }

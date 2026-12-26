@@ -368,12 +368,11 @@ function pathRelevanceQuery(query: string, projectNameTokens: Set<string> | unde
     else groups.set(key, { subtokens, count: 1 });
   }
 
-  const queryLower = query.toLowerCase();
   const prepared: PathRelevanceQuery = {
     projectNameTokens,
     empty: allWords.length === 0,
     words: [...groups.values()],
-    isTestQuery: queryLower.includes('test') || queryLower.includes('spec'),
+    isTestQuery: mentionsTests(query),
   };
   pathRelevanceQueries.delete(query);
   pathRelevanceQueries.set(query, prepared);
@@ -425,6 +424,12 @@ export function scorePathRelevance(
   }
 
   return score;
+}
+
+/** Keep incidental substrings (inspect, latest, Tester) out of test intent. */
+export function mentionsTests(query: string): boolean {
+  const words = query.replace(/([a-z0-9])([A-Z])/g, '$1 $2');
+  return /(?:^|[^\p{L}\p{N}])(?:tests?|testing|specs?|unittests?|pytest|vitest|jest|testcase)(?![\p{L}\p{N}])/iu.test(words);
 }
 
 /**

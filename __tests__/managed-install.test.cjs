@@ -61,3 +61,48 @@ test('activation preserves the working release on failed checks and switches onl
     assert.equal(fs.realpathSync(path.join(data, 'current')), second);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+test('release retirement removes only stale unneeded managed releases', async () => {
+  const { retireReleases } = await import('../scripts/deploy-local.mjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-release-retirement-'));
+  const releases = path.join(root, 'releases');
+  const now = 1_800_000_000_000;
+  const makeRelease = (name) => fs.mkdirSync(path.join(releases, name), { recursive: true });
+  const releaseName = (suffix, time) => `${suffix.repeat(40)}-${time}`;
+  const current = releaseName('a', now - 8 * 60 * 60 * 1000);
+  const previous = releaseName('b', now - 7 * 60 * 60 * 1000);
+  const running = releaseName('c', now - 6 * 60 * 60 * 1000);
+  const orphan = releaseName('d', now - 5 * 60 * 60 * 1000);
+  const recent = releaseName('e', now - 60 * 60 * 1000);
+  const unrelated = 'notes';
+  try {
+    for (const name of [current, previous, running, orphan, recent, unrelated, 'not-a-release']) makeRelease(name);
+    fs.symlinkSync(path.join(releases, current), path.join(root, 'current'));
+
+    const removed = retireReleases(root, path.join(releases, previous), {
+      inUse: (directory) => {
+        assert.equal(directory, releases);
+        return new Set([running]);
+      },
+      now,
+    });
+
+    assert.deepEqual(removed, [orphan]);
+    for (const name of [current, previous, running, recent, unrelated, 'not-a-release'])
+      assert(fs.existsSync(path.join(releases, name)), `${name} should remain`);
+    assert.equal(fs.existsSync(path.join(releases, orphan)), false);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('release retirement fails closed when running-process detection is unavailable', async () => {
+  const { retireReleases } = await import('../scripts/deploy-local.mjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-release-retirement-unknown-'));
+  const releases = path.join(root, 'releases');
+  const stale = `${'f'.repeat(40)}-1700000000000`;
+  try {
+    fs.mkdirSync(path.join(releases, stale), { recursive: true });
+    fs.symlinkSync(path.join(releases, stale), path.join(root, 'current'));
+    assert.deepEqual(retireReleases(root, null, { inUse: () => null, now: 1_800_000_000_000 }), []);
+    assert(fs.existsSync(path.join(releases, stale)));
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});

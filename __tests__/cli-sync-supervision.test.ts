@@ -67,6 +67,36 @@ describe('actual direct CLI sync command supervision', () => {
         }
         return original.call(this, dbPath, options);
       };
+      if (process.env.CG_FIXTURE_NODE_WATCHDOG === '1') {
+        const watchdog = require(${JSON.stringify(path.resolve(__dirname, '../dist/mcp/liveness-watchdog.js'))});
+        const install = watchdog.installMainThreadWatchdog;
+        watchdog.installMainThreadWatchdog = function(...args) {
+          // Select the actual portable child body without changing the
+          // platform of any other part of the CLI operation.
+          const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+          Object.defineProperty(process, 'platform', { value: 'freebsd' });
+          try { return install(...args); }
+          finally { Object.defineProperty(process, 'platform', platform); }
+        };
+      }
+      if (mode === 'observation-race') {
+        CodeGraph.open = async function(...args) {
+          const base = ${JSON.stringify(base)};
+          const ready = base + '/race-ready';
+          const held = base + '/race-held';
+          const release = base + '/race-release';
+          fs.writeFileSync(ready, 'native open entered');
+          const until = Date.now() + 6000;
+          while (!fs.existsSync(held) && Date.now() < until) pause(20);
+          if (!fs.existsSync(held)) throw new Error('watchdog observation was not held');
+          // This timer callback and subsequent wait leave the real event loop
+          // turning while the watchdog's stat is in flight. No fake heartbeat.
+          await new Promise(resolve => setTimeout(resolve, 500));
+          fs.writeFileSync(release, 'event loop resumed');
+          await new Promise(resolve => setTimeout(resolve, 1800));
+          return openGraph.call(this, ...args);
+        };
+      }
       if (mode === 'host') {
         CodeGraph.open = async function(...args) {
           process.stderr.write('HOST_WAIT_AT_OPEN ' + process.pid + ' ' + process.ppid + '\\n');
@@ -152,6 +182,55 @@ describe('actual direct CLI sync command supervision', () => {
     expect(result.stderr).toMatch(/Main thread unresponsive.*killing the wedged process/);
     if (process.platform === 'win32') expect(result.code).not.toBe(0);
     else expect(result.signal).toBe('SIGKILL');
+  }, 120_000);
+
+  it.skipIf(process.platform !== 'linux').each([{ node: false }, { node: true }])('does not kill a resumed direct CLI after a delayed watchdog observation (node=$node)', async ({ node }) => {
+    const bin = path.join(base, 'race-bin');
+    fs.mkdirSync(bin);
+    const stat = path.join(bin, 'stat');
+    fs.writeFileSync(stat, `#!/bin/bash
+p="\${@: -1}"
+if [[ "$p" == "$CG_FIXTURE_RACE_DB" && -f "$CG_FIXTURE_RACE_READY" && ! -e "$CG_FIXTURE_RACE_HELD" ]]; then
+  result=$(/usr/bin/stat "$@"); rc=$?
+  printf '%s' held > "$CG_FIXTURE_RACE_HELD"
+  while [[ ! -f "$CG_FIXTURE_RACE_RELEASE" ]]; do sleep 0.02; done
+  printf '%s\n' "$result"
+  exit "$rc"
+fi
+exec /usr/bin/stat "$@"
+`, { mode: 0o755 });
+    const nodeProbe = path.join(base, 'watchdog-stat.cjs');
+    fs.writeFileSync(nodeProbe, `
+      // Only the actual node -e watchdog child receives these exact argv.
+      if (/^\\d+$/.test(process.argv[1] || '') && process.argv[3] === process.env.CG_FIXTURE_RACE_DB) {
+        const fs = require('fs');
+        const stat = fs.statSync;
+        const sleeper = new Int32Array(new SharedArrayBuffer(4));
+        fs.statSync = function(p, ...args) {
+          const result = stat.call(this, p, ...args);
+          if (p === process.env.CG_FIXTURE_RACE_DB && fs.existsSync(process.env.CG_FIXTURE_RACE_READY) &&
+              !fs.existsSync(process.env.CG_FIXTURE_RACE_HELD)) {
+            fs.writeFileSync(process.env.CG_FIXTURE_RACE_HELD, 'held');
+            while (!fs.existsSync(process.env.CG_FIXTURE_RACE_RELEASE)) Atomics.wait(sleeper, 0, 0, 20);
+          }
+          return result;
+        };
+      }
+    `);
+    const result = await run(['--quiet'], 'observation-race', {
+      PATH: bin + path.delimiter + process.env.PATH,
+      CG_FIXTURE_NODE_WATCHDOG: node ? '1' : '0',
+      ...(node ? { NODE_OPTIONS: ((process.env.NODE_OPTIONS || '') + ' --require ' + nodeProbe).trim() } : {}),
+      CG_FIXTURE_RACE_DB: dbPath,
+      CG_FIXTURE_RACE_READY: path.join(base, 'race-ready'),
+      CG_FIXTURE_RACE_HELD: path.join(base, 'race-held'),
+      CG_FIXTURE_RACE_RELEASE: path.join(base, 'race-release'),
+    });
+    expect(fs.existsSync(path.join(base, 'race-held'))).toBe(true);
+    expect(fs.existsSync(path.join(base, 'race-release'))).toBe(true);
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.stderr).not.toContain('Main thread unresponsive');
+    expect(fs.existsSync(lockPath)).toBe(false);
   }, 120_000);
 
   it('exits when its actual designated host dies during direct open', async () => {

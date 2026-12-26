@@ -129,8 +129,8 @@ const secs = Math.round(timeoutMs / 1000);
 function kill(extra) {
   // Timestamped so daemon.log kills can be correlated with anything (#1431) —
   // computed here at kill time; this child process is never the wedged one.
+  try { process.kill(parentPid, 'SIGKILL'); } catch (e) { process.exit(0); }
   try { fs.writeSync(2, Buffer.from('[' + new Date().toISOString() + '] [CodeGraph] Main thread unresponsive for ~' + secs + 's' + (extra || '') + ' — killing the wedged process so a fresh one can start (#850). Disable with CODEGRAPH_NO_WATCHDOG=1.\\n')); } catch (e) {}
-  try { process.kill(parentPid, 'SIGKILL'); } catch (e) {}
   process.exit(0);
 }
 // Only an actual index operation owned by the watched parent can be credited.
@@ -158,17 +158,25 @@ function snap() {
 }
 let lastSnap = snap();
 let lastSnapAt = Date.now();
+let heartbeatGeneration = 0;
 function onTimeout() {
+  const generation = heartbeatGeneration;
   const cur = snap();
   if (cur.some((v, i) => v !== null && v !== lastSnap[i] && owns(progressPaths[i]))) {
     lastSnap = cur;
     timer = setTimeout(onTimeout, timeoutMs);
     return;
   }
-  kill('');
+  // File/lock observation may itself be slow. A real heartbeat or EOF may
+  // have arrived during it; let the pipe's I/O events run before deciding
+  // that the parent's earlier silence is still current.
+  setImmediate(() => {
+    if (heartbeatGeneration === generation) kill('');
+  });
 }
 let timer = setTimeout(onTimeout, timeoutMs);
 process.stdin.on('data', () => {
+  heartbeatGeneration++;
   // Keep the baseline fresh while healthy (throttled — a stat per second).
   if (progressPaths.length) {
     const t = Date.now();
@@ -200,8 +208,15 @@ owns() {
 fingerprint() { [[ -f "$1" ]] && stat -c %s:%y -- "$1" 2>/dev/null; }
 snap() { local i=0 p; for p; do last[i]=$(fingerprint "$p"); ((i+=1)); done; }
 die() {
-  printf '[%s] [CodeGraph] Main thread unresponsive for ~%ss%s — killing the wedged process so a fresh one can start (#850). Disable with CODEGRAPH_NO_WATCHDOG=1.\\n' "$(date -u +%FT%T.%3NZ)" $(((T + 500) / 1000)) "$1" >&2
-  kill -9 "$P" 2>/dev/null; exit 0
+  local timestamp
+  timestamp=$(date -u +%FT%T.%3NZ)
+  # The stats, owner read and even date can take time on a loaded host.
+  # A queued real beat (or EOF) invalidates the stale silence verdict.
+  IFS= read -r -t 0 _ && return 0
+  if kill -9 "$P" 2>/dev/null; then
+    printf '[%s] [CodeGraph] Main thread unresponsive for ~%ss%s — killing the wedged process so a fresh one can start (#850). Disable with CODEGRAPH_NO_WATCHDOG=1.\\n' "$timestamp" $(((T + 500) / 1000)) "$1" >&2
+  fi
+  exit 0
 }
 declare -a last
 snap "$@"; at=$SECONDS

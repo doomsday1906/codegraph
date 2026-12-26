@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawn } = require('node:child_process');
 
 test('deployment children use SafeTest invocation with source cwd and the staged npm prefix form', async () => {
   const { findSafeTest, safeTestInvocation } = await import('../scripts/deploy-local.mjs');
@@ -105,4 +105,38 @@ test('release retirement fails closed when running-process detection is unavaila
     assert.deepEqual(retireReleases(root, null, { inUse: () => null, now: 1_800_000_000_000 }), []);
     assert(fs.existsSync(path.join(releases, stale)));
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('release retirement detects a live process through the default process scan', async () => {
+  const { retireReleases } = await import('../scripts/deploy-local.mjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-release-retirement-process-'));
+  const releases = path.join(root, 'releases');
+  const now = 1_800_000_000_000;
+  const current = `${'1'.repeat(40)}-${now - 8 * 60 * 60 * 1000}`;
+  const running = `${'2'.repeat(40)}-${now - 7 * 60 * 60 * 1000}`;
+  const orphan = `${'3'.repeat(40)}-${now - 6 * 60 * 60 * 1000}`;
+  let child;
+  try {
+    for (const name of [current, running, orphan]) fs.mkdirSync(path.join(releases, name), { recursive: true });
+    fs.symlinkSync(path.join(releases, current), path.join(root, 'current'));
+    child = spawn(process.execPath, [
+      '-e', "process.stdout.write('ready\\n'); setInterval(() => {}, 1000)",
+      path.join(releases, running),
+    ], { stdio: ['ignore', 'pipe', 'pipe'] });
+    await new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.stdout.once('data', resolve);
+      child.once('exit', (code) => reject(new Error(`process exited before ready: ${code}`)));
+    });
+
+    assert.deepEqual(retireReleases(root, null, { now }), [orphan]);
+    assert(fs.existsSync(path.join(releases, running)), 'release referenced by a live process should remain');
+    assert.equal(fs.existsSync(path.join(releases, orphan)), false);
+  } finally {
+    if (child && child.exitCode === null && child.signalCode === null) {
+      child.kill();
+      await new Promise((resolve) => child.once('exit', resolve));
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

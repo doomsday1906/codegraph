@@ -69,7 +69,7 @@ describe('actual direct CLI sync command supervision', () => {
       };
       if (mode === 'host') {
         CodeGraph.open = async function(...args) {
-          process.stderr.write('HOST_WAIT_AT_OPEN\\n');
+          process.stderr.write('HOST_WAIT_AT_OPEN ' + process.pid + ' ' + process.ppid + '\\n');
           await new Promise(resolve => setTimeout(resolve, 5000)); // finite fallback
           return openGraph.call(this, ...args);
         };
@@ -79,14 +79,18 @@ describe('actual direct CLI sync command supervision', () => {
 
   afterEach(() => { fs.rmSync(base, { recursive: true, force: true }); });
 
-  function run(args: string[], mode = 'observe', extra: Record<string, string> = {}, onStderr?: (text: string) => void) {
+  function fixtureEnv(mode: string, extra: Record<string, string> = {}) {
     const env = {
       ...process.env, CODEGRAPH_TELEMETRY: '0', CODEGRAPH_NO_DAEMON: '1', NODE_NO_WARNINGS: '1', NO_COLOR: '1',
       CODEGRAPH_NO_WATCHDOG: '0', CODEGRAPH_MCP_DEBUG: '1', CODEGRAPH_WATCHDOG_TIMEOUT_MS: '1000',
       CODEGRAPH_PPID_POLL_MS: '100', CODEGRAPH_HOST_PPID: '', CG_FIXTURE_MODE: mode, ...extra,
     };
-    return observe(spawn(process.execPath, ['--liftoff-only', '--require', preload, BIN, 'sync', root, ...args],
-      { env, stdio: ['ignore', 'pipe', 'pipe'] }), onStderr);
+    return env;
+  }
+
+  function run(args: string[], mode = 'observe', extra: Record<string, string> = {}, onStderr?: (text: string) => void, target = root) {
+    return observe(spawn(process.execPath, ['--liftoff-only', '--require', preload, BIN, 'sync', target, ...args],
+      { env: fixtureEnv(mode, extra), stdio: ['ignore', 'pipe', 'pipe'] }), onStderr);
   }
 
   function indexPresent(): boolean {
@@ -170,5 +174,98 @@ describe('actual direct CLI sync command supervision', () => {
       expect(result.stderr).toMatch(/\[CodeGraph sync\] Parent process exited.*host pid.*aborting/);
       expect(result.stderr).not.toContain('Main thread unresponsive');
     } finally { if (!host.stdin!.writableEnded) host.stdin!.end(); await hostExit; }
+  }, 120_000);
+
+  it.each([
+    { args: [] }, { args: ['--quiet'] }, { args: ['--full-reconcile'] }, { args: ['--quiet', '--full-reconcile'] },
+  ])('refuses an uninitialized exact project without creating an index ($args)', async ({ args }) => {
+    const empty = path.join(base, 'never-initialized');
+    fs.mkdirSync(empty);
+    fs.writeFileSync(path.join(empty, 'example.ts'), 'export const stillUnindexed = 1;');
+    const result = await run(args, 'observe', { CODEGRAPH_MCP_DEBUG: '' }, undefined, empty);
+    expect(result.code).toBe(1);
+    expect(result.stderr).not.toContain('OPEN_OWNED');
+    expect(result.stderr).not.toContain('armed (child pid');
+    if (args.includes('--quiet')) expect(result.stdout + result.stderr).toBe('');
+    else expect(result.stdout + result.stderr).toMatch(/CodeGraph not initialized/);
+    expect(fs.readdirSync(empty)).toEqual(['example.ts']);
+  }, 120_000);
+
+  it.each([{ args: ['--full-reconcile'] }, { args: ['--quiet', '--full-reconcile'] }])(
+    'refuses an ineligible exact index before writable recovery ($args)', async ({ args }) => {
+      const { db } = createDatabase(dbPath);
+      try {
+        db.prepare("UPDATE project_metadata SET value = ? WHERE key = 'indexed_with_extraction_version'").run('0');
+        db.exec('DROP INDEX idx_nodes_name; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;');
+      } finally { db.close(); }
+      const before = fs.readFileSync(dbPath);
+      expect(indexPresent()).toBe(false);
+      const result = await run(args, 'observe', { CODEGRAPH_WATCHDOG_TIMEOUT_MS: '60000' });
+      expect(result.code).toBe(1);
+      expect(result.stderr).toMatch(/OPEN_OWNED \d+ read/);
+      expect(result.stderr).not.toMatch(/OPEN_OWNED \d+ write/);
+      if (args.includes('--quiet')) expect(result.stdout).toBe('');
+      else expect(result.stdout + result.stderr).toMatch(/Full filesystem reconcile refused/);
+      expect(fs.existsSync(lockPath)).toBe(false);
+      expect(fs.readFileSync(dbPath).equals(before)).toBe(true);
+      expect(indexPresent()).toBe(false);
+    }, 120_000,
+  );
+
+  it.skipIf(process.platform !== 'linux')('actual direct sync exits on genuine Linux PPID divergence', async () => {
+    // Real CLI process, no designated host passed in. Its parent exits on EOF
+    // after the CLI enters the private open seam; the CLI must detect reparenting.
+    const log = path.join(base, 'orphan.stderr');
+    const marker = path.join(base, 'orphan.pid');
+    const command = [process.execPath, '--liftoff-only', '--require', preload, BIN, 'sync', root, '--quiet'];
+    const wrapperSrc = `
+      const fs = require('node:fs');
+      const { spawn } = require('node:child_process');
+      const fd = fs.openSync(${JSON.stringify(log)}, 'a');
+      const [exe, ...args] = ${JSON.stringify(command)};
+      const child = spawn(exe, args, { detached: true, stdio: ['ignore', 'ignore', fd] });
+      fs.closeSync(fd);
+      fs.writeFileSync(${JSON.stringify(marker)}, String(child.pid));
+      child.unref();
+      process.stdin.resume();
+      process.stdin.on('end', () => process.exit(0));
+    `;
+    const wrapper = spawn(process.execPath, ['-e', wrapperSrc], {
+      env: fixtureEnv('host', { CODEGRAPH_NO_WATCHDOG: '1', CODEGRAPH_HOST_PPID: '', CODEGRAPH_WATCHDOG_TIMEOUT_MS: '60000' }),
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const finished = observe(wrapper);
+    const readLog = () => fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : '';
+    const readPid = () => fs.existsSync(marker) ? Number(fs.readFileSync(marker, 'utf8')) : 0;
+    const processState = (pid: number) => {
+      try {
+        const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+        return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[0];
+      } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
+    };
+    let childPid = 0;
+    try {
+      await expect.poll(readPid, { timeout: 30000 }).toBeGreaterThan(1);
+      childPid = readPid();
+      await expect.poll(readLog, { timeout: 30000 }).toContain(`HOST_WAIT_AT_OPEN ${childPid} ${wrapper.pid}`);
+      expect(processState(childPid)).not.toMatch(/^[ZX]$/);
+      wrapper.stdin!.end();
+      expect((await finished).code).toBe(0);
+      await expect.poll(readLog, { timeout: 30000 }).toMatch(new RegExp(
+        `\\[CodeGraph sync\\] Parent process exited \\(ppid ${wrapper.pid} -> \\d+\\); aborting`,
+      ));
+      expect(readLog()).not.toContain('Main thread unresponsive');
+      expect(readLog()).not.toContain('host pid');
+    } finally {
+      if (!wrapper.stdin!.writableEnded) wrapper.stdin!.end();
+      await finished;
+      childPid ||= readPid();
+      // No test-created orphan can outlive its exact private fixture. The
+      // injected open has a finite natural fallback even if supervision fails.
+      if (childPid) await expect.poll(() => {
+        const state = processState(childPid);
+        return state === null || state === 'Z' || state === 'X';
+      }, { timeout: 30000 }).toBe(true);
+    }
   }, 120_000);
 });

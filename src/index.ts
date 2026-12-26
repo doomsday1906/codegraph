@@ -2477,7 +2477,8 @@ export class CodeGraph {
       options,
       process.platform === 'win32'
         ? (filePath) => this.isIndexedFileStateCurrent(filePath)
-        : undefined
+        : undefined,
+      (filePath) => !!this.queries.getFileByPath(filePath)
     );
 
     // A watching graph detects frameworks again as files change: keep what

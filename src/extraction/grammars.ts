@@ -234,8 +234,35 @@ export function hasMpegTsExtension(filePath: string): boolean {
   return filePath.length > 3 && filePath.slice(-3).toLowerCase() === '.ts';
 }
 
+/** Inspect only a script header. Never open a pipe, directory or symlink as source. */
+function pythonScript(filePath: string, source?: string, rootDir?: string): boolean {
+  if (path.basename(filePath).includes('.')) return false;
+  if (source === undefined) {
+    if (!rootDir) return false;
+    const file = path.resolve(rootDir, filePath);
+    const relative = path.relative(rootDir, file);
+    if (!relative || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) return false;
+    try {
+      if (!fs.lstatSync(file).isFile()) return false;
+      const real = path.relative(fs.realpathSync(rootDir), fs.realpathSync(file));
+      if (real.startsWith('..' + path.sep) || path.isAbsolute(real)) return false;
+      const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0));
+      try {
+        if (!fs.fstatSync(fd).isFile()) return false;
+        const buf = Buffer.alloc(256);
+        source = buf.toString('utf8', 0, fs.readSync(fd, buf, 0, buf.length, 0));
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      return false;
+    }
+  }
+  return /^#![ \t]*(?:\/[^\s]*\/)?(?:env[ \t]+(?:-S[ \t]+)?)?python(?:[23](?:\.\d+)?)?(?=\s|$)/.test(source);
+}
+
 /**
- * Whether a file is one CodeGraph can parse, based purely on its extension.
+ * Whether a file is one CodeGraph can parse, by extension or an extensionless script header.
  * This is the single source of truth for "should we index this file" — derived
  * from EXTENSION_MAP so parser support and indexing selection never drift.
  *
@@ -251,8 +278,8 @@ export function isSourceFile(filePath: string, overrides?: Record<string, Langua
   if (isPlayRoutesFile(filePath)) return true; // Play `conf/routes` is extensionless
   if (isShopifyLiquidJson(filePath, rootDir)) return true; // Shopify OS 2.0 JSON templates / section groups
   if (isErlangAppFile(filePath)) return true; // OTP `.app`/`.app.src` resource files
+  if (!path.basename(filePath).includes('.')) return pythonScript(filePath, undefined, rootDir);
   const dot = filePath.lastIndexOf('.');
-  if (dot < 0) return false;
   const ext = filePath.slice(dot).toLowerCase();
   return ext in EXTENSION_MAP || (!!overrides && ext in overrides);
 }
@@ -603,6 +630,7 @@ export function detectLanguage(filePath: string, source?: string, overrides?: Re
   // Play `conf/routes` has no grammar — route through the no-symbol path; the
   // Play framework resolver extracts route nodes from it.
   if (isPlayRoutesFile(filePath)) return 'yaml';
+  if (pythonScript(filePath, source, rootDir)) return 'python';
   const ext = filePath.substring(filePath.lastIndexOf('.')).toLowerCase();
   // A Shopify theme's OS 2.0 JSON templates / section groups → the Liquid
   // extractor (it links each section `"type"` to its `sections/<type>.liquid`).

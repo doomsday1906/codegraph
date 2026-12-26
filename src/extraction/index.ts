@@ -2019,7 +2019,7 @@ function sourceScopeStamp(rootDir: string, ignoreChanges: GitIgnoreChanges): str
   };
   return hashContent(JSON.stringify([
     // Indexes produced with the old matcher need one full scope reconciliation.
-    'tracked-nested-ignore',
+    'tracked-nested-ignore-python-shebang',
     loadExtensionOverrides(rootDir), loadIncludeIgnoredPatterns(rootDir), loadExcludePatterns(rootDir), loadIncludePatterns(rootDir),
     ignoreFiles.map((file) => [file, ignoreRules(path.join(rootDir, file))]),
     gitDir ? ignoreRules(path.join(gitDir, 'info', 'exclude')) : '',
@@ -2170,7 +2170,9 @@ function collectGitStatus(repoDir: string, prefix: string, out: GitChanges, isSo
       if (committed) ignoreChanges.committed = true;
       else ignoreChanges.workingTree.add(filePath);
     }
-    if (!isSource(filePath)) return;
+    // A removed script or a changed shebang can no longer identify itself.
+    // Scoped reconciliation drops stale entries and ignores untracked data.
+    if (!isSource(filePath) && (path.basename(filePath).includes('.') || statusCode === '??')) return;
 
     if (statusCode.includes('D')) {
       // Deletions stay unfiltered: getChangedFiles acts on one only when the

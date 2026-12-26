@@ -393,7 +393,8 @@ export class FileWatcher {
     projectRoot: string,
     syncFn: (paths?: string[]) => Promise<{ filesChanged: number; durationMs: number }>,
     options: WatchOptions = {},
-    isFileStateCurrent?: (relativePath: string) => boolean
+    isFileStateCurrent?: (relativePath: string) => boolean,
+    private readonly wasIndexed?: (relativePath: string) => boolean
   ) {
     this.projectRoot = projectRoot;
     this.syncFn = syncFn;
@@ -675,7 +676,10 @@ export class FileWatcher {
       this.refreshScope(rel);
       return;
     }
-    if (!isSourceFile(rel, loadExtensionOverrides(this.projectRoot), this.projectRoot)) {
+    // A script can leave the source set by losing its shebang. Reconcile
+    // that path without waking the watcher for every non-source output.
+    if (!isSourceFile(rel, loadExtensionOverrides(this.projectRoot), this.projectRoot)
+        && (path.basename(rel).includes('.') || !this.wasIndexed?.(rel))) {
       this.maybeScheduleForRemovedDir(rel);
       return;
     }

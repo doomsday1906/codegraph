@@ -46,8 +46,9 @@ runtime below `~/.local/share/codegraph/releases`, and checks the staged runtime
 before atomically switching `current`. `~/.local/bin/codegraph` launches that
 immutable release. CLI, MCP and lifecycle use this same command. The installed
 package records its source path and exact commit. Existing processes and indexes
-stay untouched; new processes use the activated version. Previous releases remain
-available for rollback.
+stay untouched; new processes use the activated version. The release it replaced
+remains available for rollback. Older releases are removed once no running process
+was started from them.
 
 `codegraph upgrade --check` checks the maintained branch. `codegraph upgrade`
 fast-forwards the clean source checkout from `origin/agentworkspace`, then builds,
@@ -70,7 +71,7 @@ sessions can read the existing index and retry when that daemon exits.
 
 After activation, compare `codegraph upgrade --check` with the reviewed SHA
 and run `codegraph --version`. Use an owned project to check a re-index and
-query through the launcher. An earlier runtime remains under `releases/`;
+query through the launcher. The previous runtime remains under `releases/`;
 rolling it back also changes which version new processes start, so leave
 indexes rebuilt with v1.6.7 alone until their readers are compatible.
 

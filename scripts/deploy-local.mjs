@@ -99,6 +99,41 @@ export function activate(release, data, bin, check) {
   }
 }
 
+/** Release folders that a running process was started from; null when this system cannot tell. */
+function releasesInUse(releases) {
+  if (!fs.existsSync('/proc/self/exe')) return null;
+  const used = new Set();
+  for (const pid of fs.readdirSync('/proc').filter(name => /^\d+$/.test(name))) {
+    const seen = [];
+    try { seen.push(fs.readlinkSync(`/proc/${pid}/exe`)); } catch { /* ended, or another user's process */ }
+    try { seen.push(...fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0')); } catch { /* same */ }
+    for (const file of seen)
+      if (file.startsWith(releases + path.sep)) used.add(file.slice(releases.length + 1).split(path.sep)[0]);
+  }
+  return used;
+}
+
+/**
+ * Remove releases nothing needs any more. The installed one, the one it
+ * replaced (rollback), every one a running process was started from, and any
+ * staged in the last two hours (another deployment may be building it) stay.
+ */
+export function retireReleases(data, previous, { inUse = releasesInUse, now = Date.now() } = {}) {
+  const releases = path.join(fs.realpathSync(data), 'releases');
+  const used = inUse(releases);
+  if (!used) return [];
+  const keep = new Set([...used, path.basename(fs.realpathSync(path.join(data, 'current'))),
+    ...(previous ? [path.basename(previous)] : [])]);
+  const removed = [];
+  for (const name of fs.readdirSync(releases)) {
+    const staged = /^[0-9a-f]{40}-(\d{13})$/.exec(name);
+    if (!staged || keep.has(name) || now - Number(staged[1]) < 2 * 3600 * 1000) continue;
+    fs.rmSync(path.join(releases, name), { recursive: true, force: true });
+    removed.push(name);
+  }
+  return removed;
+}
+
 function main(args) {
   if (git('status', '--porcelain')) throw new Error('Source checkout must be clean before deployment.');
   if (git('branch', '--show-current') !== 'agentworkspace')
@@ -177,6 +212,8 @@ function main(args) {
   runGuarded('npm', ['ci', '--prefix', lib, '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund']);
   fs.copyFileSync(process.execPath, path.join(release, 'node'));
   fs.chmodSync(path.join(release, 'node'), 0o755);
+  const installed = path.join(dataRoot, 'current');
+  const previous = fs.existsSync(installed) ? fs.realpathSync(installed) : null;
   activate(release, dataRoot, binRoot, () => {
     const stagedEnv = { ...process.env, CODEGRAPH_TEST_DIST: path.join(lib, 'dist'), CODEGRAPH_TELEMETRY: '0' };
     runGuarded(path.join(release, 'node'), ['--liftoff-only', '--test', '__tests__/source-compatibility.test.cjs'], { env: stagedEnv });
@@ -194,6 +231,12 @@ function main(args) {
       throw new Error('Source changed during deployment; installed version preserved.');
   });
   console.log(`Installed maintained CodeGraph ${revision}\n${path.join(binRoot, 'codegraph')}`);
+  try {
+    const removed = retireReleases(dataRoot, previous);
+    if (removed.length) console.log(`Removed ${removed.length} older release(s) no process uses.`);
+  } catch (error) {
+    console.error(`Older releases were not removed: ${error.message}`); // the new release is installed either way
+  }
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
